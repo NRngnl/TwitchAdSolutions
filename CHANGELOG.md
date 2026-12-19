@@ -1,4 +1,6 @@
-## Unreleased
+## v68.5.146 (2026-12-19)
+
+Versions: vaft 68.5.146 (internal 232), vaft testing 715.0.107 (822); video-swap-new 1.116 (84), video-swap-new uBlock testing 649; strip 1.22 (39); twitch-brave-fix 1.3.4. Covers everything since v68.5.130.
 
 ### Fixed
 - **vaft 68.5.146 / vaft-testing 715.0.107 — prevent Twitch Stream Display Ads (SDA) from zooming/shrinking the video player and eliminate leftover stitched-ad markers that conflict with uBlock Origin.**
