@@ -673,7 +673,8 @@
                         } else if (e.data.key == 'FetchResponse') {
                             const responseData = e.data.value;
                             if (pendingFetchRequests.has(responseData.id)) {
-                                const { resolve, reject } = pendingFetchRequests.get(responseData.id);
+                                const { resolve, reject, timeoutId } = pendingFetchRequests.get(responseData.id);
+                                clearTimeout(timeoutId);
                                 pendingFetchRequests.delete(responseData.id);
                                 if (responseData.error) {
                                     reject(new Error(responseData.error));
@@ -4691,9 +4692,20 @@
                     headers
                 }
             };
+            // Worker-side timeout guard (6.5s, above main-thread's 5s AbortController timeout so
+            // main-thread abort normally wins): Chrome clamps muted background tabs' main-thread
+            // timers to ~60s (Intensive Wake Up Throttling), which would stall gqlRequest and
+            // block processM3U8 for a full minute without a worker-lane timer.
+            const timeoutId = setTimeout(() => {
+                if (pendingFetchRequests.has(requestId)) {
+                    pendingFetchRequests.delete(requestId);
+                    reject(new Error('GQL worker request timed out after 6500ms'));
+                }
+            }, 6500);
             pendingFetchRequests.set(requestId, {
                 resolve,
-                reject
+                reject,
+                timeoutId
             });
             postMessage({
                 key: 'FetchRequest',
@@ -4782,7 +4794,11 @@
         lastFixTime: 0,
         allBackupsAdLaden: false,// worker is holding an ad-laden backup: every type had ads this break
         loggedAdLadenStallSkip: false,
-        isLive: true
+        isLive: true,
+        bgStuckSince: 0,// when the player entered a stuck Idle/Ready/Buffering/readyState<2 state without userPauseIntent
+        bgStuckLastCt: -1,// playhead when bgStuckSince started
+        bgStuckLastRecoverAt: 0,// cooldown timestamp for bounded Idle/Buffering/readyState<2 recovery
+        bgStuckNudgeAt: 0// timestamp of last lightweight playPlayer() nudge before escalating to soft reload
     };
     // play() hands back a promise whose rejection tells apart the browser refusing the call
     // (NotAllowedError — autoplay policy on a backgrounded tab) from a play() that went through
@@ -4804,6 +4820,8 @@
         timers: [],
         chains: 0,// resume chains fired during the current hidden period
         lastChainAt: 0,
+        lastIdlePlayAt: 0,
+        lastPauseCt: -1,
         loggedGiveUp: false
     };
     const BackgroundResumeRetryDelaysMs = [150, 600, 1800, 4000];
@@ -4817,9 +4835,42 @@
         backgroundResumeState.timers = [];
     }
     function scheduleBackgroundResume(video) {
-        if (backgroundResumeState.chains > 0 && Date.now() - backgroundResumeState.lastChainAt > BackgroundResumeStrikeWindowMs) {
+        const now = Date.now();
+        if (backgroundResumeState.chains > 0 && now - backgroundResumeState.lastChainAt > BackgroundResumeStrikeWindowMs) {
             backgroundResumeState.chains = 0;
             backgroundResumeState.loggedGiveUp = false;
+        }
+        // Detect Twitch player-core MSE teardown pauses (pState === 'Idle' with !player.isPaused(),
+        // or rapid <1.5s readyState <= 1 teardown bursts while a resume chain is already in flight):
+        // player-core emits consecutive pause events while tearing down MSE, burning both #255
+        // strikes within <1s and locking the tab dead until focus. Do not count teardown pauses as
+        // separate media-key strikes; still respect the 2-chain cap for real media-key pauses
+        // (readyState >= 2 or player.isPaused() === true).
+        let playerState = '';
+        let playerWantsPlay = false;
+        let activePlayer = null;
+        try {
+            activePlayer = typeof playerForMonitoringBuffering !== 'undefined' && playerForMonitoringBuffering ? playerForMonitoringBuffering.player : null;
+            if (activePlayer) {
+                playerState = typeof activePlayer.getState === 'function' ? String(activePlayer.getState() || '') : '';
+                playerWantsPlay = typeof activePlayer.isPaused === 'function' ? activePlayer.isPaused() === false : false;
+            }
+        } catch {}
+        const isIdleTeardown = (playerState === 'Idle' && playerWantsPlay)
+            || (backgroundResumeState.chains > 0 && backgroundResumeState.timers.length > 0
+                && typeof video.readyState === 'number' && video.readyState <= 1
+                && (now - backgroundResumeState.lastChainAt) < 1500);
+        if (isIdleTeardown) {
+            // Do not burn a media-key strike or flip userPauseIntent on Twitch's own Idle/MSE
+            // teardown. video.play() alone cannot wake pState === 'Idle' with an empty MSE buffer;
+            // nudge activePlayer.play() once per 10s, and let checkBackgroundStuckWatchdog handle
+            // bounded player-level recovery if it remains stuck.
+            if (activePlayer && (!backgroundResumeState.lastIdlePlayAt || now - backgroundResumeState.lastIdlePlayAt >= 10000)) {
+                backgroundResumeState.lastIdlePlayAt = now;
+                console.log('[AD DEBUG] Twitch paused hidden tab during Idle/MSE teardown (state ' + (playerState || 'unknown') + ', readyState ' + video.readyState + ') — skipping media-key strike and nudging player');
+                playPlayer(activePlayer, 'hidden-tab Idle teardown');
+            }
+            return;
         }
         if (backgroundResumeState.chains >= BackgroundResumeMaxChains) {
             if (!backgroundResumeState.loggedGiveUp) {
@@ -4834,15 +4885,18 @@
             return;
         }
         backgroundResumeState.chains++;
-        backgroundResumeState.lastChainAt = Date.now();
+        backgroundResumeState.lastChainAt = now;
+        backgroundResumeState.lastPauseCt = Number.isFinite(video.currentTime) ? video.currentTime : -1;
         clearBackgroundResumeTimers();
         console.log('[AD DEBUG] Twitch paused a hidden tab (ad-time background pause, issue #255) — resuming (chain ' + backgroundResumeState.chains + '/' + BackgroundResumeMaxChains + ')');
         playPlayer(video, 'hidden-tab pause');
         for (const delay of BackgroundResumeRetryDelaysMs) {
             backgroundResumeState.timers.push(setTimeout(() => {
                 if (!isDocumentHidden()) return;// the tab-focus handler owns the visible side
-                if (video.isConnected && video.paused && !video.ended && !isPlayerBufferingPause()) {// buffering resumes by itself
-                    playPlayer(video, 'hidden-tab resume retry');
+                if (playerBufferState.userPauseIntent) return;
+                const v = (typeof getPlayerVideoElement === 'function' ? getPlayerVideoElement() : null) || video;
+                if (v.isConnected && v.paused && !v.ended && !isPlayerBufferingPause()) {// buffering resumes by itself
+                    playPlayer(v, 'hidden-tab resume retry');
                 }
             }, delay));
         }
@@ -4932,6 +4986,94 @@
         loggedOfflineSkipAt = now;
         console.log('[AD DEBUG] Offline (navigator.onLine=false) — skipping ' + what + '; it cannot succeed and would spend the recovery budget needed once the connection returns');
     }
+    // Attach pause/play intent listeners to a <video> immediately (used after setSrc so a freshly
+    // mounted element in a background tab is hooked before the next throttled monitor tick).
+    function ensureVideoIntentHook(video) {
+        if (!video || video.__tasIntentHooked) { return; }
+        video.__tasIntentHooked = true;
+        video.addEventListener('pause', () => {
+            if (playerBufferState.weJustPaused && (Date.now() - playerBufferState.weJustPaused) <= 2000) {
+                return;// our own pause (pause/play fix, MSE-teardown) — not user intent
+            }
+            notePauseEdge(video, 'pause');
+            if (isPlayerBufferingPause()) {
+                return;
+            }
+            if (isDocumentHidden() && !DisableBackgroundResume) {
+                scheduleBackgroundResume(video);
+                return;
+            }
+            playerBufferState.userPauseIntent = true;
+        });
+        video.addEventListener('play', () => {
+            notePauseEdge(video, 'play');
+            playerBufferState.userPauseIntent = false;
+            playerBufferState.loggedPauseIntent = false;
+        });
+    }
+    // Bounded watchdog for players stuck in Twitch's Buffering pause, Idle/Ready teardown, or
+    // readyState < 2 without user pause intent. The main buffer-stall monitor skips those states
+    // via playerNotActivelyPlaying, which previously left background/throttled tabs wedged forever.
+    // Fires only after >=15s with no playhead progress, nudges player.play() first, and escalates
+    // at most once per 60s (respecting reload cap, offline guard, iOS soft-reload, and PiP downgrade).
+    function checkBackgroundStuckWatchdog(player, state, tickVideo, now) {
+        try {
+            if (!player || !tickVideo || tickVideo.ended || playerBufferState.userPauseIntent
+                || !playerBufferState.hasStreamStarted || isActivelyStrippingAds
+                || state?.props?.content?.type !== 'live' || isOfflineNow()) {
+                playerBufferState.bgStuckSince = 0;
+                playerBufferState.bgStuckLastCt = -1;
+                playerBufferState.bgStuckNudgeAt = 0;
+                return;
+            }
+            let pState = '';
+            let pPaused = false;
+            try {
+                pState = typeof player.getState === 'function' ? String(player.getState() || '') : '';
+                pPaused = typeof player.isPaused === 'function' ? !!player.isPaused() : false;
+            } catch {}
+            const isStuckState = isPlayerBufferingPause()
+                || (!pPaused && (tickVideo.readyState < 2 || pState === 'Idle' || pState === 'Ready'));
+            if (!isStuckState) {
+                playerBufferState.bgStuckSince = 0;
+                playerBufferState.bgStuckLastCt = -1;
+                playerBufferState.bgStuckNudgeAt = 0;
+                return;
+            }
+            const ct = Number(tickVideo.currentTime) || 0;
+            if (!playerBufferState.bgStuckSince || (playerBufferState.bgStuckLastCt >= 0 && Math.abs(ct - playerBufferState.bgStuckLastCt) > 0.5)) {
+                playerBufferState.bgStuckSince = now;
+                playerBufferState.bgStuckLastCt = ct;
+                return;
+            }
+            if (now - playerBufferState.bgStuckSince < 15000) { return; }
+            const cooldownOk = !playerBufferState.bgStuckLastRecoverAt || (now - playerBufferState.bgStuckLastRecoverAt) >= 60000;
+            const recentReload = playerBufferState.lastReloadAt && (now - playerBufferState.lastReloadAt) < 15000;
+            if (!cooldownOk || recentReload) { return; }
+            if (!playerBufferState.bgStuckNudgeAt) {
+                playerBufferState.bgStuckNudgeAt = now;
+                console.log('[AD DEBUG] Stuck player watchdog (' + ((now - playerBufferState.bgStuckSince) / 1000).toFixed(1) + 's in state ' + (pState || 'unknown') + ', readyState ' + tickVideo.readyState + ', paused ' + tickVideo.paused + ') — nudging player.play()');
+                playPlayer(player, 'stuck-state watchdog nudge');
+                return;
+            }
+            if (now - playerBufferState.bgStuckNudgeAt < 5000) { return; }
+            playerBufferState.bgStuckLastRecoverAt = now;
+            playerBufferState.bgStuckSince = 0;
+            playerBufferState.bgStuckLastCt = -1;
+            playerBufferState.bgStuckNudgeAt = 0;
+            const canReload = !iosSoftReload && (DisableReloadCap || !playerBufferState.recoveryReloadUsed);
+            if (canReload) {
+                console.log('[AD DEBUG] Stuck player watchdog — still stuck after nudge (state ' + (pState || 'unknown') + ', readyState ' + tickVideo.readyState + ', paused ' + tickVideo.paused + ') — bounded soft reload');
+                playerBufferState.recoveryReloadUsed = true;
+                doTwitchPlayerTask(false, true, 'soft', true);
+                logRecoveryOutcome('Stuck-player watchdog reload', 6000);
+            } else {
+                console.log('[AD DEBUG] Stuck player watchdog — reload cap/iOS active, trying pause/play recovery');
+                doTwitchPlayerTask(true, false);
+                logRecoveryOutcome('Stuck-player watchdog nudge', 3000);
+            }
+        } catch {}
+    }
     function monitorPlayerBuffering() {
         // Always reschedule the next tick, even if the body throws — a single unexpected
         // exception (e.g. a Twitch-side player-shape change) would otherwise silently kill
@@ -4979,6 +5121,18 @@
                 }
                 noteFrozenPicture(video);
                 noteTimelineRestart(video);
+                if (typeof backgroundResumeState !== 'undefined' && backgroundResumeState.chains > 0 && video && !video.paused && !video.ended && video.readyState >= 3) {
+                    const ct = Number(video.currentTime) || 0;
+                    if (backgroundResumeState.lastPauseCt < 0) {
+                        backgroundResumeState.lastPauseCt = ct;
+                    } else if (ct - backgroundResumeState.lastPauseCt >= 2 || ct < backgroundResumeState.lastPauseCt - 1) {
+                        // Genuine playback progress (>=2s advanced, or fresh timeline after reload):
+                        // clear prior hidden-tab resume strikes without resetting on transient play events.
+                        backgroundResumeState.chains = 0;
+                        backgroundResumeState.loggedGiveUp = false;
+                        backgroundResumeState.lastPauseCt = -1;
+                    }
+                }
             }
         }
         if (playerForMonitoringBuffering) {
@@ -5004,6 +5158,9 @@
                               playerBufferState.recoveryReloadUsed = false;
                               playerBufferState.userPauseIntent = false;
                         playerBufferState.loggedPauseIntent = false;
+                              playerBufferState.bgStuckSince = 0;
+                              playerBufferState.bgStuckLastCt = -1;
+                              playerBufferState.bgStuckNudgeAt = 0;
                           }
                       }
                     }
@@ -5138,6 +5295,17 @@
             } catch (err) {
                 console.error('error when monitoring player for buffering: ' + err);
                 playerForMonitoringBuffering = null;
+            }
+        }
+        if (playerForMonitoringBuffering && tickVideo) {
+            if (!tickVideo.paused && tickVideo.readyState >= 2) {
+                if (playerBufferState.bgStuckSince) {
+                    playerBufferState.bgStuckSince = 0;
+                    playerBufferState.bgStuckLastCt = -1;
+                    playerBufferState.bgStuckNudgeAt = 0;
+                }
+            } else if (typeof checkBackgroundStuckWatchdog === 'function') {
+                checkBackgroundStuckWatchdog(playerForMonitoringBuffering.player, playerForMonitoringBuffering.state, tickVideo, now);
             }
         }
         if (playerBufferState.inAdBreak || (playerBufferState.adBreakEndedAt && Date.now() - playerBufferState.adBreakEndedAt < 15000)) { trackAdBreakStall(playerForMonitoringBuffering); }
@@ -5672,7 +5840,7 @@
             const endFreeze = noteFrozenPicture._endFreeze || (noteFrozenPicture._endFreeze = (s) => { s.frozenFor = 0; s.frozenSince = 0; s.logged = false; s.counted = false; s.onReturn = false; });// silently: no 'moving again' line
             const reset = noteFrozenPicture._reset || (noteFrozenPicture._reset = (s) => { s.time = -1; s.frames = -1; s.frozenFor = 0; s.frozenSince = 0; s.logged = false; s.counted = false; s.onReturn = false; });
             if (!video || typeof video.getVideoPlaybackQuality !== 'function') { reset(st); return; }
-            if (isDocumentHidden()) {
+            if (isDocumentHidden() && !(typeof document !== 'undefined' && document.pictureInPictureElement)) {
                 st.sawHidden = true;
                 st.visibleSince = 0;
                 reset(st);
@@ -5743,17 +5911,20 @@
     const pauseLogState = { count: 0, pausedAt: 0, logged: false, lastEl: null };
     function notePauseEdge(video, kind) {
         try {
+            if (!video) { return; }
             const now = Date.now();
-            const hidden = isDocumentHidden();
-            const where = 'page ' + (hidden ? 'hidden' : 'visible') + ', readyState ' + video.readyState + ', playhead ' + (Number(video.currentTime) || 0).toFixed(1) + 's';
             if (kind === 'pause') {
                 pauseLogState.count++;
                 pauseLogState.pausedAt = now;
                 const n = pauseLogState.count;
                 const el = pauseLogState.lastEl === null ? 'first element seen' : (pauseLogState.lastEl === video ? 'same element' : 'new element');
                 pauseLogState.lastEl = video;
-                pauseLogState.logged = n <= 20 || n % 20 === 0;
+                // Full logging for first 20 pauses, sampled every 20 up to 100, then every 500 up to
+                // 5000 (hard session cap prevents spin loops from dumping megabytes to console).
+                pauseLogState.logged = n <= 20 || (n <= 100 && n % 20 === 0) || (n <= 5000 && n % 500 === 0);
                 if (!pauseLogState.logged) { return; }
+                const hidden = isDocumentHidden();
+                const where = 'page ' + (hidden ? 'hidden' : 'visible') + ', readyState ' + video.readyState + ', playhead ' + (Number(video.currentTime) || 0).toFixed(1) + 's';
                 let brk = 'no ad break seen yet';
                 if (playerBufferState.inAdBreak) {
                     brk = 'during an ad break';
@@ -5772,15 +5943,19 @@
                 } else if (pauseCallState.installed) {
                     caller = ', no pause() call from page script (the browser paused it)';
                 }
-                console.log('[AD DEBUG] Video paused' + who + ' (#' + n + ') — ' + where + ', ' + brk + ', ' + el + ps + caller);
+                const capNote = n === 5000 ? ' (pause-edge logging capped for this session)' : '';
+                console.log('[AD DEBUG] Video paused' + who + ' (#' + n + ') — ' + where + ', ' + brk + ', ' + el + ps + caller + capNote);
                 return;
             }
             if (kind === 'play' && pauseLogState.pausedAt) {
-                const secs = ((now - pauseLogState.pausedAt) / 1000).toFixed(1);
                 const wasLogged = pauseLogState.logged;
+                const pausedAt = pauseLogState.pausedAt;
                 pauseLogState.pausedAt = 0;
                 pauseLogState.logged = false;
                 if (wasLogged) {
+                    const hidden = isDocumentHidden();
+                    const where = 'page ' + (hidden ? 'hidden' : 'visible') + ', readyState ' + video.readyState + ', playhead ' + (Number(video.currentTime) || 0).toFixed(1) + 's';
+                    const secs = ((now - pausedAt) / 1000).toFixed(1);
                     console.log('[AD DEBUG] Video playing again after ' + secs + 's paused — ' + where);
                 }
             }
@@ -5953,7 +6128,8 @@
             const readFrames = (el) => { try { return el && typeof el.getVideoPlaybackQuality === 'function' ? Number(el.getVideoPlaybackQuality().totalVideoFrames) : NaN; } catch { return NaN; } };
             const ev = getPlayerVideoElement();
             const t0 = ev ? ev.currentTime : NaN;
-            const f0 = isDocumentHidden() ? NaN : readFrames(ev);
+            const hiddenNoPip0 = isDocumentHidden() && !(typeof document !== 'undefined' && document.pictureInPictureElement);
+            const f0 = hiddenNoPip0 ? NaN : readFrames(ev);
             const reloadAt0 = playerBufferState.lastReloadAt;
             setTimeout(() => {
                 try {
@@ -5962,7 +6138,8 @@
                     // A reload can keep the element (iosSoftReload): a playhead diff across it measures the reload.
                     const reloaded = playerBufferState.lastReloadAt !== reloadAt0;
                     const same = v === ev && Number.isFinite(t0) && !reloaded;
-                    const frames = (same && Number.isFinite(f0) && !isDocumentHidden()) ? readFrames(v) - f0 : NaN;
+                    const hiddenNoPip1 = isDocumentHidden() && !(typeof document !== 'undefined' && document.pictureInPictureElement);
+                    const frames = (same && Number.isFinite(f0) && !hiddenNoPip1) ? readFrames(v) - f0 : NaN;
                     console.log('[AD DEBUG] ' + label + ' outcome after ' + (delayMs / 1000) + 's: '
                         + (same ? 'playhead advanced ' + (v.currentTime - t0).toFixed(1) + 's' : (v === ev ? 'same element' : 'new element') + ', now ' + v.currentTime.toFixed(1) + 's')
                         + (reloaded ? ', reloaded' : '')
@@ -6504,6 +6681,14 @@
             return;
         }
         const wasPaused = player.isPaused() || player.core?.paused;
+        if (wasPaused && playerBufferState.userPauseIntent) {
+            // User deliberately paused — respect their intent, don't auto-resume or reload
+            if (!playerBufferState.loggedPauseIntent) {
+                playerBufferState.loggedPauseIntent = true;
+                console.log('[AD DEBUG] Respecting user pause intent — skipping auto-resume');
+            }
+            return;
+        }
         // iOS/iPadOS anti-churn (restores the pixeltris-era "bail if paused" reload guard, scoped to
         // Apple touch): a reload re-instantiates the media element, which needs a user gesture to resume
         // on iOS — re-firing it while the player is already paused just re-creates the black-screen +
@@ -6513,16 +6698,8 @@
             console.log('[AD DEBUG] iOS/iPadOS: skipping reload — player already paused (anti-churn; tap to resume)');
             return;
         }
-        // Only block pause/play toggle if already paused — still allow reloads
+        // Only block pause/play toggle if already paused — still allow recovery reloads when !userPauseIntent
         if (isPausePlay && wasPaused) {
-            // User deliberately paused — respect their intent, don't auto-resume
-            if (playerBufferState.userPauseIntent) {
-                if (!playerBufferState.loggedPauseIntent) {
-                    playerBufferState.loggedPauseIntent = true;
-                    console.log('[AD DEBUG] Respecting user pause intent — skipping auto-resume');
-                }
-                return;
-            }
             // If WE recently called pause/play and player is still paused, retry play (stuck from autoplay policy or ad-state interference)
             if (playerBufferState.weJustPaused && (Date.now() - playerBufferState.weJustPaused) < 10000) {
                 try { playPlayer(player, 'resume retry'); } catch {}
@@ -6535,9 +6712,22 @@
         playerBufferState.lastFixTime = Date.now();
         playerBufferState.numSame = 0;
         if (isPausePlay) {
+            playerBufferState.weJustPaused = Date.now();
             player.pause();
             playPlayer(player, 'pause/play fix');
+            return;
+        }
+        if (isReload && typeof document !== 'undefined' && document.pictureInPictureElement) {
+            // Downgrade to pause/play to preserve PiP — setSrc exits PiP.
+            // Arm weJustPaused before pausing so our own pause does not trip userPauseIntent or
+            // burn hidden-tab #255 strikes while the main tab is hidden; stamp lastReloadAt and arm
+            // checkStoppedAfterStallFix() so a stuck downgrade can still recover.
             playerBufferState.weJustPaused = Date.now();
+            playerBufferState.lastReloadAt = playerBufferState.weJustPaused;
+            player.pause();
+            playPlayer(player, 'PiP reload downgrade');
+            console.log('[AD DEBUG] Downgraded reload to pause/play to preserve PiP');
+            if (typeof checkStoppedAfterStallFix === 'function') { checkStoppedAfterStallFix(); }
             return;
         }
         // forceReload: the caller has seen the video decoder frozen while the audio plays on. That player reads
@@ -6623,6 +6813,16 @@
             if (reloadKind === 'early' && iosSoftReload) {
                 console.log('[AD DEBUG] iOS/iPadOS: downgrading hard reload to soft — keeps media element user-gesture-blessed (avoids black-screen + play-icon stall); access-token refresh is retained, so Source quality can still be restored. Opt-out: twitchAdSolutions_iosSoftReload=false');
             }
+            // Capture this tab's actual mute state BEFORE setSrc() and before any hard-reload pre-mute:
+            // even when localStorage['video-muted'] is null (fresh muted tab / player.setMuted without LS),
+            // a tab muted before reload must stay muted after reload unless #200 silent-remute recovery applies.
+            let preReloadMuted = false;
+            try {
+                const vForMute = getPlayerVideoElement();
+                preReloadMuted = vForMute ? !!vForMute.muted : !!player.core?.state?.muted;
+            } catch {
+                preReloadMuted = !!player.core?.state?.muted;
+            }
             // The element being reloaded, for the FFZ note below, the compressor watch before setSrc and
             // the 3000ms resume's new-or-same-element report.
             let preReloadVideo = null;
@@ -6650,7 +6850,10 @@
                     // recover from Twitch's silent re-mute regardless of elapsed time. Users
                     // muted from session start (vaftEverUnmuted=false) are respected. Opt-out
                     // via localStorage twitchAdSolutions_recoverFromSilentMute=false.
-                    const shouldRecover = playerBufferState.vaftEverUnmuted && RecoverFromSilentMute;
+                    const explicitMutedLS = localStorageHookFailed && tabMutedBeforeReload !== null
+                        ? tabMutedBeforeReload
+                        : !!lsSnapshot['video-muted']?.includes('"default":true');
+                    const shouldRecover = playerBufferState.vaftEverUnmuted && RecoverFromSilentMute && !explicitMutedLS;
                     const shouldSetup = v && (wasInitiallyUnmuted || shouldRecover);
                     console.log('[AD DEBUG] Pre-mute entry — v=' + (v ? 'present' : 'null') + ', v.muted=' + (v ? v.muted : 'n/a') + ', branch=' + (v && !v.muted ? (hardReload ? 'pre-mute' : 'no-premute-restore-only') : (v && v.muted ? (shouldRecover ? 'already-muted-recover' : 'already-muted-respect') : 'no-video-skip')) + ', vaftEverUnmuted=' + !!playerBufferState.vaftEverUnmuted + ', RecoverFromSilentMute=' + RecoverFromSilentMute + ', reload=' + (hardReload ? 'hard (pre-mutes)' : 'soft+token-refresh (restore/backstop only)'));
                     if (shouldSetup) {
@@ -6727,38 +6930,54 @@
                     }
                 } catch {}
             }
-            // Filter MSE-teardown pause events from tripping userPauseIntent during
-            // the reload window — v637 follow-up to v636 (issue #200).
-            // refreshToken as well as hardReload: a token refresh swaps the source even when
-            // the media instance is reused (the iOS downgrade), so Twitch can still dispatch
-            // the teardown pause. Unarmed, that reads as userPauseIntent, which suppresses the
-            // 5500ms unmute backstop — armed on this path too, see the gate above — and lets a
-            // phantom pause stand in for a real one.
-            if (hardReload || refreshToken) {
-                playerBufferState.weJustPaused = Date.now();
-            }
+            // Arm weJustPaused for ALL setSrc reloads (soft, token-refresh, and hard) so teardown
+            // pause events emitted by Twitch during setSrc never burn hidden-tab #255 strikes or
+            // flip userPauseIntent to true (blocking post-reload resume and the 5500ms backstop).
+            playerBufferState.weJustPaused = Date.now();
             // Before setSrc: FFZ swaps the element inside it. See armFfzCompressorResume.
             // Guarded: nothing here may stop the reload itself.
             getPlayerAndState._cache = null;
             try { armFfzCompressorResume(preReloadVideo); } catch {}
             playerState.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: refreshToken });
             postTwitchWorkerMessage('TriggeredPlayerReload');
-            // Resume playback with retry — only if user hadn't manually paused
-            if (!wasPaused) {
-                playPlayer(player, 'reload');
-                // Retry resume if play() didn't take effect
-                setTimeout(() => {
-                    try {
-                        if (player.isPaused() && !player.core?.paused) {
-                            playPlayer(player, 'post-reload resume retry');
-                        }
-                    } catch {}
-                }, 1500);
-            }
+            try {
+                const postSrcVideo = getPlayerVideoElement();
+                if (postSrcVideo && typeof ensureVideoIntentHook === 'function') { ensureVideoIntentHook(postSrcVideo); }
+            } catch {}
+            playPlayer(player, 'reload');
             // Always restore muted/volume state after reload — Chrome autoplay policy can force muted.
             // Block must always run: if Twitch hasn't written LS values yet (fresh session, private mode,
             // cleared cache), the video still needs unmute after Chrome's autoplay mute on reload.
+            // Bounded post-reload resume retries (1500ms / 3000ms / 5000ms) cancel immediately once
+            // !v.paused && v.readyState >= 2 or userPauseIntent is true, and always call playPlayer
+            // before unmuting so muted-autoplay permission stays intact during play().
             {
+                let postReloadDone = false;
+                let retry5000Timer = null;
+                setTimeout(() => {
+                    try {
+                        if (postReloadDone || playerBufferState.userPauseIntent) {
+                            postReloadDone = true;
+                            if (retry5000Timer) { clearTimeout(retry5000Timer); retry5000Timer = null; }
+                            return;
+                        }
+                        const v = getPlayerVideoElement();
+                        if (v && typeof ensureVideoIntentHook === 'function') { ensureVideoIntentHook(v); }
+                        if (v && !v.paused && v.readyState >= 2) {
+                            postReloadDone = true;
+                            if (retry5000Timer) { clearTimeout(retry5000Timer); retry5000Timer = null; }
+                            return;
+                        }
+                        if (v && !v.ended && (v.paused || v.readyState < 2)) {
+                            playPlayer(v, 'post-reload resume retry (1.5s)');
+                        }
+                        let pState = '';
+                        try { pState = String(player.getState?.() || ''); } catch {}
+                        if (player.isPaused?.() || pState === 'Ready' || pState === 'Idle') {
+                            playPlayer(player, 'post-reload player retry (1.5s)');
+                        }
+                    } catch {}
+                }, 1500);
                 setTimeout(() => {
                     try {
                         for (const [k, v] of Object.entries(lsSnapshot)) {
@@ -6774,35 +6993,32 @@
                         // script that still resolved by DOM order, so an ad element first in the
                         // DOM could have taken this unmute and this drift seek (#249/#245).
                         const postReloadVideo = getPlayerVideoElement();
-                        // Respect user's mute intent: only force-unmute if this tab didn't intend mute.
+                        if (postReloadVideo && typeof ensureVideoIntentHook === 'function') { ensureVideoIntentHook(postReloadVideo); }
+                        // Respect user's mute intent: never unmute a tab that was already muted
+                        // before the reload (even when localStorage['video-muted'] is null).
                         // On Firefox (localStorageHookFailed), shared localStorage can hold another
                         // tab's mute flag, so prefer this tab's pre-reload player.core.state.muted.
                         const userIntendedMute = localStorageHookFailed && tabMutedBeforeReload !== null
                             ? tabMutedBeforeReload
-                            : !!lsSnapshot['video-muted']?.includes('"default":true');
-                        if (postReloadVideo && postReloadVideo.muted && !userIntendedMute) {
-                            postReloadVideo.muted = false;
-                        }
-                        // Resume if the element landed paused. FFZ's audio compressor replaces
-                        // the <video> on every player.load() without carrying playback intent
-                        // (FrankerFaceZ/FrankerFaceZ#1855, opened against FFZ and never merged),
-                        // so the element our own reload creates can land paused and sit there
-                        // until the user clicks play. The play() immediately after setSrc cannot
-                        // cover that: it runs before the replacement element exists. This check
-                        // re-resolves from the DOM, so it finds whatever element is actually
-                        // mounted now, FFZ's or Twitch's.
-                        // Nothing else recovers this. The monitor's stall branch requires
-                        // !player.isPaused(), so a paused player drops out of it entirely rather
-                        // than being caught late, and the loading-circle check only runs while
-                        // actively stripping. Not FFZ-specific: any cause of a paused element
-                        // after our reload is picked up.
-                        // userPauseIntent is the correct guard here, as the sibling unmute above
-                        // uses it: weJustPaused is armed across the reload, so the MSE-teardown
-                        // pause Twitch dispatches during setSrc does not read as the user's.
+                            : (preReloadMuted || !!lsSnapshot['video-muted']?.includes('"default":true'));
+                        // Resume BEFORE unmuting so play() keeps muted-autoplay permission in
+                        // background tabs. FFZ's audio compressor replaces the <video> on every
+                        // player.load() without carrying playback intent (FFZ#1855), and slow MSE
+                        // init on hidden tabs can also leave the element paused after setSrc.
                         if (postReloadVideo && postReloadVideo.paused && !postReloadVideo.ended
                             && !playerBufferState.userPauseIntent) {
                             console.log('[AD DEBUG] Post-reload resume — element landed paused after reload' + describePausedLanding(postReloadVideo, preReloadVideo));
                             playPlayer(postReloadVideo, 'post-reload resume');
+                            if (postReloadVideo.readyState < 2) {
+                                playPlayer(player, 'post-reload player resume');
+                            }
+                        }
+                        if (postReloadVideo && postReloadVideo.muted && !userIntendedMute) {
+                            postReloadVideo.muted = false;
+                        }
+                        if (playerBufferState.userPauseIntent || (postReloadVideo && !postReloadVideo.paused && postReloadVideo.readyState >= 2)) {
+                            postReloadDone = true;
+                            if (retry5000Timer) { clearTimeout(retry5000Timer); retry5000Timer = null; }
                         }
                         // Correct live drift after reload.
                         // For hard reload with large drift (>5s), hard-seek to live edge to flush
@@ -6822,6 +7038,24 @@
                         }
                     } catch {}
                 }, 3000);
+                retry5000Timer = setTimeout(() => {
+                    retry5000Timer = null;
+                    try {
+                        if (postReloadDone || playerBufferState.userPauseIntent) { return; }
+                        const v = getPlayerVideoElement();
+                        if (v && typeof ensureVideoIntentHook === 'function') { ensureVideoIntentHook(v); }
+                        if (!v || v.ended || (!v.paused && v.readyState >= 2)) {
+                            postReloadDone = true;
+                            return;
+                        }
+                        playPlayer(v, 'post-reload resume retry (5s)');
+                        let pState = '';
+                        try { pState = String(player.getState?.() || ''); } catch {}
+                        if (v.readyState < 2 || player.isPaused?.() || pState === 'Ready' || pState === 'Idle') {
+                            playPlayer(player, 'post-reload player retry (5s)');
+                        }
+                    } catch {}
+                }, 5000);
             }
             return;
         }

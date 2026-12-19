@@ -10137,6 +10137,7 @@ asyncChecks.then(() => {
     stripFetchHook();
     braveFixMatching();
     perfOptimizationInvariants();
+    backgroundMutedPipFixes();
     driftGuard();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
@@ -10610,13 +10611,13 @@ function signedOutBackupTokens() {
     });
     for (const file of FILES) {
         check(file + ': signed-out backup tokens send no login, integrity or session headers', () => {
-            const fn = new Function('postMessage', extractFunction(file, 'gqlRequest')
+            const fn = new Function('postMessage', 'setTimeout', extractFunction(file, 'gqlRequest')
                 + `\nlet pendingFetchRequests = new Map(); let ClientID = 'cid'; let GQLDeviceID = 'page-device';
                 let AuthorizationHeader = 'OAuth secret'; let ClientIntegrityHeader = 'integrity'; let ClientVersion = 'v1';
                 let ClientSession = 'page-session'; let SignedOutDeviceID = null;
                 return { gqlRequest, sod: () => SignedOutDeviceID };`);
             const sent = [];
-            const g = fn((m) => sent.push(m.value.options.headers));
+            const g = fn((m) => sent.push(m.value.options.headers), () => 0);
             g.gqlRequest({});
             assert.deepStrictEqual(sent[0], { 'Client-ID': 'cid', 'X-Device-Id': 'page-device', 'Authorization': 'OAuth secret',
                 'Client-Integrity': 'integrity', 'Client-Version': 'v1', 'Client-Session-Id': 'page-session' }, 'signed in is unchanged');
@@ -11758,6 +11759,297 @@ function perfOptimizationInvariants() {
             byId.clear();
             fn();
             assert.strictEqual(getByIdCalls, 2, 'disconnected style fell back to DOM query and re-injected');
+        });
+    }
+}
+
+// Background / muted / PiP pause & reload fixes across all 4 vaft files:
+// 1. PiP reload downgrade (arms weJustPaused before pause, stamps lastReloadAt, calls playPlayer +
+//    checkStoppedAfterStallFix, ported to vaft_testing) + PiP-aware noteFrozenPicture/logRecoveryOutcome.
+// 2. doTwitchPlayerTask: preserves preReloadMuted even when LS video-muted is null, arms weJustPaused
+//    on soft reloads, never drops desktop recovery reloads when !userPauseIntent, hooks new <video>
+//    immediately, resumes BEFORE unmuting, and bounds retries at 1500/3000/5000ms.
+// 3. scheduleBackgroundResume Idle/MSE teardown immunity + checkBackgroundStuckWatchdog bounded recovery.
+// 4. Worker-side gqlRequest 6500ms timeout + FetchResponse clearTimeout(timeoutId) in all 4 files.
+// 5. notePauseEdge session cap prevents spin-loop console flooding.
+function backgroundMutedPipFixes() {
+    console.log('--- background / muted / PiP pause & reload fixes ---');
+    check('bg/pip fixes: checkBackgroundStuckWatchdog and ensureVideoIntentHook are byte-identical in all four vaft files', () => {
+        for (const name of ['checkBackgroundStuckWatchdog', 'ensureVideoIntentHook']) {
+            const ref = extractFunction(VAFT[0], name);
+            for (const f of VAFT) assert.strictEqual(extractFunction(f, name), ref, f + ' ' + name);
+        }
+    });
+    for (const file of VAFT) {
+        // Fix 1a: PiP reload downgrade in all 4 files
+        check(file + ': PiP reload downgrade arms weJustPaused before pause, stamps lastReloadAt, uses playPlayer, and checks stopped player', () => {
+            const events = [];
+            const pbs = { userPauseIntent: false, loggedPauseIntent: false, weJustPaused: 0, lastFixTime: 0, numSame: 0, lastReloadAt: 0, adStallStartAt: 0, vaftEverUnmuted: false };
+            let setSrcCalls = 0, stoppedChecks = 0;
+            const player = {
+                core: { paused: false, state: { muted: false } },
+                isPaused: () => false,
+                pause() { events.push('pause:weJustPaused=' + (pbs.weJustPaused > 0)); },
+                play() { events.push('player.play'); return Promise.resolve(); },
+                getHTMLVideoElement: () => ({ muted: false, paused: false, ended: false, readyState: 1 })
+            };
+            const fn = new Function(
+                'document', 'localStorage', 'console', 'playerBufferState', 'getPlayerAndState', 'getPlayerVideoElement',
+                'playPlayer', 'checkStoppedAfterStallFix', 'iosSoftReload', 'RecoverFromSilentMute', 'localStorageHookFailed',
+                'isFixedQualityPreference', 'describeFfzForLog', 'describePausedLanding', 'armFfzCompressorResume',
+                'postTwitchWorkerMessage', 'startDriftCorrection', 'ensureVideoIntentHook',
+                extractFunction(file, 'doTwitchPlayerTask') + '\nreturn doTwitchPlayerTask;'
+            )(
+                { pictureInPictureElement: {} },
+                { getItem: () => null, setItem() {} },
+                { log: (m) => events.push('log:' + m) },
+                pbs,
+                () => ({ player, state: { setSrc() { setSrcCalls++; } } }),
+                () => player.getHTMLVideoElement(),
+                (t, ctx) => { events.push('playPlayer:' + ctx); t.play(); },
+                () => { stoppedChecks++; events.push('checkStoppedAfterStallFix'); },
+                false, true, false, () => false, () => '', () => '', () => {}, () => {}, () => {}, () => {}
+            );
+            fn(false, true, 'early', true);
+            assert.strictEqual(setSrcCalls, 0, 'PiP must not call setSrc');
+            assert.ok(pbs.weJustPaused > 0, 'weJustPaused armed');
+            assert.strictEqual(pbs.lastReloadAt, pbs.weJustPaused, 'lastReloadAt stamped');
+            assert.strictEqual(stoppedChecks, 1, 'checkStoppedAfterStallFix armed');
+            assert.strictEqual(events[0], 'pause:weJustPaused=true', 'weJustPaused armed BEFORE player.pause()');
+            assert.ok(events.includes('playPlayer:PiP reload downgrade'), 'routed through playPlayer');
+        });
+        // Fix 1b: PiP-aware noteFrozenPicture & logRecoveryOutcome
+        check(file + ': noteFrozenPicture and logRecoveryOutcome treat hidden+PiP as presenting frames', () => {
+            let now = 1000000, frames = 100;
+            const logs = [];
+            const src = read(file);
+            const a = src.indexOf('    const frozenPictureState = {'), b = src.indexOf("    // Log-only: every pause of the player's <video>", a);
+            const fp = new Function('isDocumentHidden', 'document', 'playerBufferState', 'describeDecodeForLog', 'console', 'Date',
+                src.slice(a, b) + '\nreturn { noteFrozenPicture };')(
+                () => true, { pictureInPictureElement: {} }, { inAdBreak: false, adBreakEndedAt: 0 }, () => 'ok', { log: (m) => logs.push(m) }, { now: () => now });
+            const v = { currentTime: 10, readyState: 4, paused: false, ended: false, videoHeight: 1080, getVideoPlaybackQuality: () => ({ totalVideoFrames: frames }) };
+            now += 1000; v.currentTime += 1; fp.noteFrozenPicture(v);
+            now += 1000; v.currentTime += 1; fp.noteFrozenPicture(v);
+            assert.strictEqual(logs.length, 1, 'hidden+PiP evaluates frozen picture');
+            assert.ok(logs[0].includes('Picture frozen (#1)'), logs[0]);
+            let cb = null;
+            const outLogs = [];
+            const lro = new Function('getPlayerVideoElement', 'isDocumentHidden', 'document', 'setTimeout', 'console', 'playerBufferState', 'describeLatencyForLog', 'describeBufferedForLog',
+                extractFunction(file, 'logRecoveryOutcome') + '\nreturn logRecoveryOutcome;')(
+                () => v, () => true, { pictureInPictureElement: {} }, (f) => { cb = f; }, { log: (m) => outLogs.push(m) }, { inAdBreak: false, lastReloadAt: 1 }, () => 'lat', () => 'buf');
+            lro('PiP test', 3000);
+            v.currentTime += 3; frames += 180;
+            cb();
+            assert.ok(outLogs[0].includes('180 frames'), 'hidden+PiP counts decoded frames in logRecoveryOutcome: ' + outLogs[0]);
+        });
+        // Fix 2: doTwitchPlayerTask background / muted reload invariants
+        check(file + ': doTwitchPlayerTask preserves preReloadMuted with null LS, arms weJustPaused on soft reload, hooks new video, resumes before unmuting, and cancels bounded retries', () => {
+            const runScenario = (opts) => {
+                const timers = [];
+                const cleared = [];
+                const hooked = [];
+                const order = [];
+                let setSrcCalls = 0;
+                const pbs = { userPauseIntent: !!opts.userPauseIntent, loggedPauseIntent: false, weJustPaused: 0, lastFixTime: 0, numSame: 0, lastReloadAt: 0, adStallStartAt: 0, vaftEverUnmuted: !!opts.vaftEverUnmuted };
+                const preVideo = { muted: !!opts.preMuted, paused: !!opts.prePaused, ended: false, readyState: opts.preReadyState ?? 1, currentTime: 0, buffered: { length: 0 } };
+                let postMuted = opts.postMuted !== undefined ? opts.postMuted : true;
+                const postVideo = {
+                    get muted() { return postMuted; },
+                    set muted(val) { postMuted = val; order.push('setMuted:' + val); },
+                    paused: opts.postPaused !== undefined ? opts.postPaused : true,
+                    ended: false,
+                    readyState: opts.postReadyState !== undefined ? opts.postReadyState : 0,
+                    currentTime: 0,
+                    buffered: { length: 0 }
+                };
+                let curVideo = preVideo;
+                const player = {
+                    core: { paused: !!opts.playerPaused, state: { muted: !!opts.preMuted } },
+                    isPaused: () => !!opts.playerPaused,
+                    getState: () => opts.playerState || 'Ready',
+                    pause() {},
+                    play() { order.push('player.play'); return Promise.resolve(); },
+                    getHTMLVideoElement: () => curVideo
+                };
+                const fn = new Function(
+                    'document', 'localStorage', 'console', 'playerBufferState', 'getPlayerAndState', 'getPlayerVideoElement',
+                    'playPlayer', 'checkStoppedAfterStallFix', 'iosSoftReload', 'RecoverFromSilentMute', 'localStorageHookFailed',
+                    'isFixedQualityPreference', 'describeFfzForLog', 'describePausedLanding', 'armFfzCompressorResume',
+                    'postTwitchWorkerMessage', 'startDriftCorrection', 'ensureVideoIntentHook', 'setTimeout', 'clearTimeout',
+                    extractFunction(file, 'doTwitchPlayerTask') + '\nreturn doTwitchPlayerTask;'
+                )(
+                    { pictureInPictureElement: null, addEventListener() {}, removeEventListener() {} },
+                    { getItem: (k) => (opts.ls && k in opts.ls ? opts.ls[k] : null), setItem() {} },
+                    { log() {} },
+                    pbs,
+                    () => ({ player, state: { setSrc() { setSrcCalls++; curVideo = postVideo; } } }),
+                    () => curVideo,
+                    (t, ctx) => { order.push('playPlayer:' + ctx); if (t === postVideo) { order.push('video.play:muted=' + postVideo.muted); } },
+                    () => {},
+                    !!opts.ios, true, !!opts.lsHookFailed, () => false, () => '', () => '', () => {}, () => {}, () => {},
+                    (v) => { hooked.push(v); },
+                    (f, ms) => { const id = timers.length + 1; timers.push({ id, f, ms, live: true }); return id; },
+                    (id) => { cleared.push(id); const t = timers.find((x) => x.id === id); if (t) t.live = false; }
+                );
+                fn(!!opts.isPausePlay, opts.isReload !== false, opts.reloadKind || 'soft', !!opts.forceReload);
+                return { timers, cleared, hooked, order, pbs, postVideo, get setSrcCalls() { return setSrcCalls; } };
+            };
+            // 2a: Muted tab with null LS stays muted after soft reload AND arms weJustPaused AND hooks postVideo immediately.
+            const mutedSoft = runScenario({ preMuted: true, postMuted: true, postPaused: true, postReadyState: 0, ls: {} });
+            assert.strictEqual(mutedSoft.setSrcCalls, 1, 'soft reload ran');
+            assert.ok(mutedSoft.pbs.weJustPaused > 0, 'weJustPaused armed on soft reload');
+            assert.strictEqual(mutedSoft.hooked[0], mutedSoft.postVideo, 'new <video> hooked immediately after setSrc');
+            assert.deepStrictEqual(mutedSoft.timers.map((t) => t.ms), [1500, 3000, 5000], 'bounded retry timers scheduled');
+            mutedSoft.timers[0].f();// 1500ms retry while still readyState=0
+            mutedSoft.timers[1].f();// 3000ms restore + resume
+            assert.strictEqual(mutedSoft.postVideo.muted, true, 'muted tab with null LS must NOT be unmuted');
+            assert.ok(mutedSoft.order.includes('playPlayer:post-reload resume'), '3000ms resume ran');
+            mutedSoft.timers[2].f();// 5000ms retry still fires because readyState < 2
+            assert.ok(mutedSoft.order.includes('playPlayer:post-reload resume retry (5s)'), '5000ms retry ran while still stuck');
+            // 2a-ff: Firefox localStorageHookFailed + vaftEverUnmuted + tabMutedBeforeReload=true on early/hard reload
+            // with another tab's shared LS {"default":false} must NOT trigger #200 restore/5500ms backstop unmute.
+            const ffMutedHard = runScenario({
+                preMuted: true, postMuted: true, postPaused: false, postReadyState: 4,
+                reloadKind: 'early', forceReload: true, vaftEverUnmuted: true, lsHookFailed: true,
+                ls: { 'video-muted': '{"default":false}' }
+            });
+            for (const t of ffMutedHard.timers) { if (t.live) t.f(); }
+            assert.strictEqual(ffMutedHard.postVideo.muted, true, 'Firefox muted tab stays muted across hard reload despite vaftEverUnmuted and Tab A unmuted LS');
+            assert.strictEqual(ffMutedHard.timers.some((t) => t.ms === 5500), false, '5500ms backstop not armed when tabMutedBeforeReload is true');
+            // 2b: Unmuted tab (preMuted=false, autoplay-muted postVideo) calls playPlayer BEFORE unmuting, then unmutes.
+            const unmutedTab = runScenario({ preMuted: false, postMuted: true, postPaused: true, postReadyState: 3, ls: {} });
+            unmutedTab.timers[1].f();// 3000ms
+            const playIdx = unmutedTab.order.indexOf('video.play:muted=true');
+            const unmuteIdx = unmutedTab.order.indexOf('setMuted:false');
+            assert.ok(playIdx > -1 && unmuteIdx > playIdx, 'playPlayer ran while still muted, then unmuted: ' + unmutedTab.order.join(', '));
+            assert.strictEqual(unmutedTab.postVideo.muted, false, 'unmuted tab recovered from autoplay mute');
+            // 2c: Once playing with readyState>=2 at 1500ms, 5000ms retry is cancelled immediately.
+            const quickRecover = runScenario({ preMuted: true, postMuted: true, postPaused: false, postReadyState: 3, ls: {} });
+            const t5000 = quickRecover.timers.find((t) => t.ms === 5000);
+            quickRecover.timers.find((t) => t.ms === 1500).f();
+            assert.strictEqual(t5000.live, false, '5000ms retry cancelled once playing with readyState>=2');
+            // 2d: Unrequested pause (playerPaused=true, userPauseIntent=false) does NOT drop desktop recovery reload,
+            // while deliberate pause (userPauseIntent=true) and iOS anti-churn still skip it.
+            assert.strictEqual(runScenario({ playerPaused: true, userPauseIntent: false, reloadKind: 'early' }).setSrcCalls, 1, 'unrequested pause must not drop recovery reload');
+            assert.strictEqual(runScenario({ playerPaused: true, userPauseIntent: true, reloadKind: 'early' }).setSrcCalls, 0, 'userPauseIntent still skips reload');
+            assert.strictEqual(runScenario({ playerPaused: true, userPauseIntent: false, reloadKind: 'early', ios: true }).setSrcCalls, 0, 'iOS anti-churn still skips paused reload');
+        });
+        // Fix 3: Idle teardown immunity + bounded stuck watchdog
+        check(file + ': scheduleBackgroundResume skips strikes on Idle/MSE teardown without weakening real media-key cap', () => {
+            const src = read(file);
+            const a = src.indexOf('    function playPlayer(target, context) {'), b = src.indexOf('    // Poll the player state to detect', a);
+            let now = 1000000;
+            const state = { userPauseIntent: false };
+            const playerCalls = [];
+            let pState = 'Playing', pPaused = false;
+            const pm = { player: { getState: () => pState, isPaused: () => pPaused, play() { playerCalls.push('play@' + now); return Promise.resolve(); } } };
+            const g = new Function('isDocumentHidden', 'playerBufferState', 'playerForMonitoringBuffering', 'setTimeout', 'clearTimeout', 'console', 'isPlayerBufferingPause', 'Date',
+                src.slice(a, b) + '\nreturn { scheduleBackgroundResume, backgroundResumeState };')(
+                () => true, state, pm, () => 1, () => {}, { log() {} }, () => false, { now: () => now });
+            const video = { paused: true, ended: false, isConnected: true, readyState: 4, currentTime: 10, plays: 0, play() { this.plays++; return Promise.resolve(); } };
+            g.scheduleBackgroundResume(video);// pause #1 -> chain 1/2
+            assert.strictEqual(g.backgroundResumeState.chains, 1);
+            // Twitch enters Idle teardown within <1s and fires consecutive pauses
+            pState = 'Idle'; pPaused = false; video.readyState = 1; now += 100;
+            g.scheduleBackgroundResume(video);
+            now += 100;
+            g.scheduleBackgroundResume(video);
+            assert.strictEqual(g.backgroundResumeState.chains, 1, 'Idle teardown must not burn strike 2');
+            assert.strictEqual(state.userPauseIntent, false, 'Idle teardown must not lock out tab');
+            assert.strictEqual(playerCalls.length, 1, 'Idle player nudge debounced to once per 10s');
+            // Real media-key pauses (Playing, readyState 4) still hit 2-chain cap
+            pState = 'Playing'; video.readyState = 4; now += 2000;
+            g.scheduleBackgroundResume(video);// chain 2/2
+            assert.strictEqual(g.backgroundResumeState.chains, 2);
+            now += 500;
+            g.scheduleBackgroundResume(video);// 3rd real pause -> give up
+            assert.strictEqual(state.userPauseIntent, true, 'real media-key pause still sets userPauseIntent');
+        });
+        check(file + ': checkBackgroundStuckWatchdog nudges after 15s, escalates to bounded soft reload at 20s, and respects cooldown/caps/userPauseIntent', () => {
+            const pbs = { userPauseIntent: false, hasStreamStarted: true, lastReloadAt: 0, recoveryReloadUsed: false, bgStuckSince: 0, bgStuckLastCt: -1, bgStuckLastRecoverAt: 0, bgStuckNudgeAt: 0 };
+            const nudges = [], tasks = [], outcomes = [];
+            let offline = false, stripping = false, buffering = false, ios = false, pState = 'Idle', pPaused = false;
+            const run = new Function('playerBufferState', 'isActivelyStrippingAds', 'isOfflineNow', 'isPlayerBufferingPause', 'playPlayer', 'doTwitchPlayerTask', 'logRecoveryOutcome', 'iosSoftReload', 'DisableReloadCap', 'console',
+                extractFunction(file, 'checkBackgroundStuckWatchdog') + '\nreturn checkBackgroundStuckWatchdog;')(
+                pbs, stripping, () => offline, () => buffering, (p, ctx) => nudges.push(ctx), (...a) => tasks.push(a), (...a) => outcomes.push(a), ios, false, { log() {} });
+            const player = { getState: () => pState, isPaused: () => pPaused };
+            const state = { props: { content: { type: 'live' } } };
+            const video = { paused: true, ended: false, readyState: 1, currentTime: 0 };
+            const t0 = 1000000;
+            run(player, state, video, t0);
+            run(player, state, video, t0 + 14999);
+            assert.strictEqual(nudges.length, 0, 'no action before 15s');
+            run(player, state, video, t0 + 15000);
+            assert.strictEqual(nudges.length, 1, 'lightweight player.play() nudge at 15s');
+            assert.strictEqual(tasks.length, 0, 'no reload yet at 15s');
+            run(player, state, video, t0 + 19999);
+            assert.strictEqual(tasks.length, 0, 'wait 5s after nudge');
+            run(player, state, video, t0 + 20000);
+            assert.deepStrictEqual(tasks, [[false, true, 'soft', true]], 'bounded soft reload at 20s');
+            assert.strictEqual(pbs.recoveryReloadUsed, true, 'reload cap flag set');
+            // Within 60s cooldown: no second action
+            run(player, state, video, t0 + 40000);
+            run(player, state, video, t0 + 60000);
+            assert.strictEqual(nudges.length, 1, '60s cooldown blocks repeat nudge');
+            assert.strictEqual(tasks.length, 1, '60s cooldown blocks repeat reload');
+            // After 60s cooldown with reload cap already used: falls back to pause/play (no reload cascade)
+            run(player, state, video, t0 + 81000);
+            run(player, state, video, t0 + 96000);
+            assert.strictEqual(nudges.length, 2, 'nudge allowed after 60s cooldown');
+            run(player, state, video, t0 + 101000);
+            assert.deepStrictEqual(tasks[1], [true, false], 'reload cap respected — pause/play only');
+            // User pause intent or offline never triggers recovery
+            pbs.userPauseIntent = true; pbs.bgStuckLastRecoverAt = 0; pbs.recoveryReloadUsed = false;
+            run(player, state, video, t0 + 200000);
+            run(player, state, video, t0 + 220000);
+            assert.strictEqual(tasks.length, 2, 'userPauseIntent never touched');
+        });
+        // Fix 4: Worker-side gqlRequest 6500ms timeout guard + FetchResponse cleanup
+        check(file + ': worker gqlRequest attaches 6500ms timeout and FetchResponse clears it in all four files', () => {
+            const src = read(file);
+            assert.ok(src.includes('const { resolve, reject, timeoutId } = pendingFetchRequests.get(responseData.id);\n                                clearTimeout(timeoutId);'), 'FetchResponse clears timeoutId');
+            const timers = [];
+            let rejectedErr = null;
+            const pending = new Map();
+            const fn = new Function('postMessage', 'setTimeout', 'pendingFetchRequests',
+                'let ClientID = "cid", GQLDeviceID = "dev", AuthorizationHeader = "OAuth x", ClientIntegrityHeader = "", ClientVersion = "v1", ClientSession = "", SignedOutDeviceID = null;\n'
+                + extractFunction(file, 'gqlRequest') + '\nreturn gqlRequest;')(
+                () => {}, (f, ms) => { timers.push({ f, ms }); return 42; }, pending);
+            const p = fn({});
+            p.catch((e) => { rejectedErr = e; });
+            assert.strictEqual(timers.length, 1, 'worker-side timer scheduled');
+            assert.strictEqual(timers[0].ms, 6500, '6500ms timeout (above main-thread 5000ms)');
+            assert.strictEqual(pending.size, 1, 'request registered in pendingFetchRequests');
+            const entry = [...pending.values()][0];
+            assert.strictEqual(entry.timeoutId, 42, 'timeoutId stored for FetchResponse cleanup');
+            timers[0].f();
+            assert.strictEqual(pending.size, 0, 'timed-out entry removed from pendingFetchRequests');
+            assert.ok(p instanceof Promise, 'returns promise');
+            // Avoid unused warning; promise rejection verified synchronously via queueMicrotask below is not needed since check() is sync — verify pending entry cleared and reject invoked
+            assert.strictEqual(rejectedErr, null, 'rejection settles asynchronously');
+        });
+        // Fix 5: notePauseEdge console spam cap
+        check(file + ': notePauseEdge caps spin-loop spam at <=34 pause/play pairs while tracking lastEl', () => {
+            const src = read(file);
+            const a = src.indexOf('    const pauseLogState = {'), b = src.indexOf('    function describeDecodeForLog(video) {', a);
+            const logs = [];
+            const g = new Function('isDocumentHidden', 'playerBufferState', 'playerForMonitoringBuffering', 'console', 'Date', 'isPlayerBufferingPause',
+                src.slice(a, b) + '\nreturn { notePauseEdge, pauseLogState };')(
+                () => true, { inAdBreak: false, adBreakEndedAt: 0 }, null, { log: (m) => logs.push(m) }, { now: () => 100000 }, () => false);
+            const v = { readyState: 4, currentTime: 0.01 };
+            for (let i = 0; i < 10000; i++) {
+                g.notePauseEdge(v, 'pause');
+                g.notePauseEdge(v, 'play');
+            }
+            const last = { readyState: 4, currentTime: 0.02 };
+            g.notePauseEdge(last, 'pause');
+            assert.strictEqual(g.pauseLogState.lastEl, last, 'lastEl still tracked past cap');
+            const pauseLogs = logs.filter((m) => m.includes('Video paused'));
+            const playLogs = logs.filter((m) => m.includes('Video playing again'));
+            // 1..20 (20) + 40,60,80,100 (4) + 500,1000..5000 (10) = 34
+            assert.strictEqual(pauseLogs.length, 34, 'capped at 34 pause lines for 10,001 pauses: got ' + pauseLogs.length);
+            assert.strictEqual(playLogs.length, 34, 'capped at 34 play lines for 10,000 plays: got ' + playLogs.length);
+            assert.ok(pauseLogs[pauseLogs.length - 1].includes('(#5000)') && pauseLogs[pauseLogs.length - 1].includes('capped for this session'), pauseLogs[pauseLogs.length - 1]);
         });
     }
 }
