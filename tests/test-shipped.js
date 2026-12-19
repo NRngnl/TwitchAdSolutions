@@ -10136,6 +10136,7 @@ asyncChecks.then(() => {
     vsnBackupToken();
     stripFetchHook();
     braveFixMatching();
+    perfOptimizationInvariants();
     driftGuard();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
@@ -11369,6 +11370,96 @@ function switchDiscontinuity() {
             assert.ok(!videoRefNormal._style.has('inset-inline-start'), 'cleared inline-only inset-inline-start');
             assert.ok(!videoRefNormal._style.has('width'), 'cleared width alongside inset-inline-start');
             assert.strictEqual(videoRefNormal._style.get('opacity'), '1', 'unrelated opacity still untouched');
+        });
+    }
+}
+
+// Performance optimization invariants (vaft 68.5.147 / testing 715.0.108):
+// Verifies cache invalidation on mutable signifiers, exact parseAttributes semantics,
+// O(1) getPlayerAndState cache reuse/invalidation, and connected-style fast path.
+function perfOptimizationInvariants() {
+    console.log('--- performance optimization & cache invariants ---');
+    for (const file of VAFT) {
+        check(file + ': hasAdTags invalidates cached regex on in-place AdSignifiers mutation & escapes metacharacters', () => {
+            const sigs = ['stitched-ad', 'EXT-X-CUE-OUT', 'twitch-stitched'];
+            const fn = new Function('AdSignifiers', extractFunction(file, 'hasAdTags') + '\nreturn hasAdTags;')(sigs);
+            assert.strictEqual(fn('#EXTM3U\n#EXTINF:2.000,live\nhttps://x/1.ts'), false);
+            assert.strictEqual(fn('CLASS="twitch-stitched-ad"'), true);
+            sigs.push('custom.ad+tag(1)');
+            assert.strictEqual(fn('customXadtag1'), false, 'regex metacharacters must be escaped');
+            assert.strictEqual(fn('prefix custom.ad+tag(1) suffix'), true, 'in-place push invalidates cache');
+            sigs[0] = '';
+            sigs.length = 1;
+            assert.strictEqual(fn('stitched-ad'), false, 'shrunk/empty signifier list returns false');
+        });
+        check(file + ': parseAttributes preserves exact semantics across quoted, escaped, numeric, and empty values', () => {
+            const parse = new Function(extractFunction(file, 'parseAttributes') + '\nreturn parseAttributes;')();
+            assert.deepStrictEqual(parse(null), {});
+            assert.deepStrictEqual(parse(''), {});
+            assert.deepStrictEqual(
+                parse('#EXT-X-STREAM-INF:BANDWIDTH=6000000,CODECS="avc1.64002A,mp4a.40.2",RESOLUTION=1920x1080,FRAME-RATE=60.000,VIDEO="chunked"'),
+                { BANDWIDTH: 6000000, CODECS: 'avc1.64002A,mp4a.40.2', RESOLUTION: '1920x1080', 'FRAME-RATE': 60, VIDEO: 'chunked' }
+            );
+            assert.deepStrictEqual(
+                parse('X-TV-TWITCH-AD-POD-LENGTH="5",EMPTY=,NEG=-2.5,ESCAPED="a\\\\b",YES=YES'),
+                { 'X-TV-TWITCH-AD-POD-LENGTH': '5', EMPTY: 0, NEG: -2.5, ESCAPED: 'a\\b', YES: 'YES' }
+            );
+        });
+        check(file + ': getPlayerAndState reuses O(1) cache while connected and invalidates on disconnect or 5s TTL', () => {
+            let now = 1000000;
+            let videoConnected = true;
+            let walkChecks = 0;
+            const video = { get isConnected() { return videoConnected; } };
+            const playerInstance = { core: { state: {} }, getHTMLVideoElement: () => video };
+            const playerWrapper = {
+                get setPlayerActive() { walkChecks++; return () => {}; },
+                props: { mediaPlayerInstance: playerInstance }
+            };
+            const stateNode = { setSrc: () => {}, setInitialPlaybackSettings: () => {} };
+            const fiber = { stateNode: playerWrapper, child: { stateNode: stateNode, child: null, sibling: null }, sibling: null };
+            const root = { __reactContainer$abc: fiber };
+            const doc = { querySelector: (sel) => (sel === '#root' ? root : {}) };
+            const get = new Function('document', 'Date', 'console', 'watchPlayerErrors', 'let cachedRootNode = null;\n' + extractFunction(file, 'getPlayerAndState') + '\nreturn getPlayerAndState;')(
+                doc, { now: () => now }, { log: () => {} }, () => {});
+            const first = get();
+            assert.strictEqual(first.player, playerInstance);
+            assert.strictEqual(first.state, stateNode);
+            const walksAfterFirst = walkChecks;
+            assert.ok(walksAfterFirst >= 1, 'initial lookup walked fiber tree');
+            now += 600;
+            const second = get();
+            assert.strictEqual(second.player, playerInstance);
+            assert.strictEqual(walkChecks, walksAfterFirst, 'cache hit skipped fiber walk');
+            videoConnected = false;
+            now += 600;
+            get();
+            assert.ok(walkChecks > walksAfterFirst, 'disconnected video invalidated cache');
+            videoConnected = true;
+            get();
+            const walksAfterReconnect = walkChecks;
+            now += 5001;
+            get();
+            assert.ok(walkChecks > walksAfterReconnect, '5s TTL invalidated cache');
+        });
+        check(file + ': ensureSdaNoShrinkStyle skips getElementById while cached style is connected', () => {
+            let getByIdCalls = 0;
+            let connected = true;
+            const byId = new Map();
+            const doc = {
+                head: { appendChild: (el) => { el.isConnected = connected; byId.set(el.id, el); } },
+                getElementById: (id) => { getByIdCalls++; return byId.get(id) || null; },
+                createElement: (tag) => ({ tagName: tag.toUpperCase(), id: '', textContent: '', get isConnected() { return connected; }, set isConnected(v) { connected = v; } })
+            };
+            const fn = new Function('document', extractFunction(file, 'ensureSdaNoShrinkStyle') + '\nreturn ensureSdaNoShrinkStyle;')(doc);
+            fn();
+            assert.strictEqual(getByIdCalls, 1, 'initial check queried DOM once');
+            fn();
+            fn();
+            assert.strictEqual(getByIdCalls, 1, 'connected cached style skipped DOM query');
+            connected = false;
+            byId.clear();
+            fn();
+            assert.strictEqual(getByIdCalls, 2, 'disconnected style fell back to DOM query and re-injected');
         });
     }
 }

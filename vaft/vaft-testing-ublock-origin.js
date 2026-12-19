@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 822;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 823;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft-testing v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -1206,61 +1206,91 @@ twitch-videoad.js text/javascript
         let podSeconds = 0;
         const starts = [];
         let lastAdStartMs = 0;
-        const liveStarts = [];
+        let liveStarts = null;
         if (typeof textStr !== 'string') {
             return { seconds: 0, ads: 0, endMs: 0, starts: [], podEndMs: 0, podSeconds: 0, liveResumeMs: 0 };
         }
-        for (const line of textStr.split('\n')) {
+        const len = textStr.length;
+        let searchFrom = 0;
+        let classPos;
+        while ((classPos = textStr.indexOf('CLASS="twitch-s', searchFrom)) !== -1) {
+            const lineStart = classPos === 0 ? 0 : textStr.lastIndexOf('\n', classPos - 1) + 1;
+            let lineEnd = textStr.indexOf('\n', classPos + 15);
+            if (lineEnd === -1) { lineEnd = len; }
+            searchFrom = lineEnd + 1;
+            // Skip unrelated twitch-s* classes (e.g. twitch-session) without slicing.
+            const isStreamSource = textStr.startsWith('tream-source"', classPos + 15);
+            const isStitchedAd = !isStreamSource && textStr.startsWith('titched-ad"', classPos + 15);
+            if (!isStreamSource && !isStitchedAd) {
+                const candidateLine = textStr.slice(lineStart, lineEnd);
+                if (!candidateLine.includes('CLASS="twitch-stream-source"') && !candidateLine.includes('CLASS="twitch-stitched-ad"')) {
+                    continue;
+                }
+            }
+            const line = textStr.slice(lineStart, lineEnd);
             // Twitch marks every content switch with a twitch-stream-source DATERANGE: the ad's
             // own source when it starts, and STREAM-SOURCE="live" at the exact millisecond the
             // last ad ends (equal to START-DATE + DURATION on every committed fixture that runs
             // that far). Collected here and resolved against the ads below.
-            if (line.indexOf('CLASS="twitch-stream-source"') !== -1) {
-                if (line.indexOf('STREAM-SOURCE="live"') !== -1) {
-                    const lm = line.match(/START-DATE="([^"]+)"/);
-                    const lms = lm ? Date.parse(lm[1]) : NaN;
-                    if (Number.isFinite(lms)) { liveStarts.push(lms); }
+            if (isStreamSource || line.includes('CLASS="twitch-stream-source"')) {
+                if (!line.includes('STREAM-SOURCE="live"')) { continue; }
+                const sdPos = line.indexOf('START-DATE="');
+                const sdEnd = sdPos !== -1 ? line.indexOf('"', sdPos + 12) : -1;
+                const lms = sdEnd !== -1 ? Date.parse(line.slice(sdPos + 12, sdEnd)) : NaN;
+                if (Number.isFinite(lms)) {
+                    if (!liveStarts) { liveStarts = []; }
+                    liveStarts.push(lms);
                 }
                 continue;
             }
-            if (line.indexOf('CLASS="twitch-stitched-ad"') === -1) { continue; }
-            const dm = line.match(/[,:]DURATION=([0-9.]+)/);
-            if (!dm) { continue; }
-            const dv = parseFloat(dm[1]);
+            // Locate ,DURATION= or :DURATION= (not POD-FILLED-DURATION=).
+            let durPos = line.indexOf('DURATION=');
+            let dv = NaN;
+            while (durPos !== -1) {
+                const prevChar = durPos > 0 ? line[durPos - 1] : '';
+                if (prevChar === ',' || prevChar === ':') {
+                    const firstChar = line[durPos + 9] || '';
+                    if ((firstChar >= '0' && firstChar <= '9') || firstChar === '.') {
+                        dv = parseFloat(line.slice(durPos + 9));
+                        break;
+                    }
+                }
+                durPos = line.indexOf('DURATION=', durPos + 9);
+            }
             if (!Number.isFinite(dv) || dv <= 0) { continue; }
             seconds += dv;
             ads++;
-            const sm = line.match(/START-DATE="([^"]+)"/);
-            if (sm) {
-                const startMs = Date.parse(sm[1]);
-                if (Number.isFinite(startMs)) {
-                    lastAdStartMs = Math.max(lastAdStartMs, startMs);
-                    endMs = Math.max(endMs, startMs + dv * 1000);
-                    // START-DATE identifies the ad — distinct ads start at distinct times.
-                    // The caller unions these across the whole break, because `ads` above
-                    // counts one window and a pod is disclosed one ad per poll: a single
-                    // window says nothing about how much of the pod was ever marked.
-                    starts.push(sm[1]);
-                    // Twitch declares the WHOLE pod's length here, and we were never reading
-                    // it: `seconds` above sums only the ads currently marked, which is one of
-                    // five on a real midroll, so the tail was measured against a fifth of the
-                    // pod. Confirmed on both captures (POD-LENGTH 1 / FILLED 30s, POD-LENGTH 5
-                    // / FILLED 150s) and against a field log whose 3-ad pod ran 88.0s.
-                    // This is NOT the podLength * 30 that v68.5.33 removed: that 30 was ours,
-                    // this is Twitch's own number. Requires POD-POSITION=0, because the pod's
-                    // start is that ad's START-DATE and deriving it from a later position would
-                    // mean inventing a per-ad length -- exactly what v68.5.33 took out. Only
-                    // position 0 has ever been seen marked, so the other case is unmeasured.
-                    const pp = line.match(/POD-POSITION="(\d+)"/);
-                    const fd = line.match(/POD-FILLED-DURATION="([0-9.]+)"/);
-                    if (pp && pp[1] === '0' && fd) {
-                        const fdv = parseFloat(fd[1]);
-                        if (Number.isFinite(fdv) && fdv > 0 && startMs + fdv * 1000 > podEndMs) {
-                            podEndMs = startMs + fdv * 1000;
-                            podSeconds = fdv;
-                        }
-                    }
-                }
+            const sdPos = line.indexOf('START-DATE="');
+            const sdEnd = sdPos !== -1 ? line.indexOf('"', sdPos + 12) : -1;
+            if (sdEnd === -1) { continue; }
+            const startStr = line.slice(sdPos + 12, sdEnd);
+            const startMs = Date.parse(startStr);
+            if (!Number.isFinite(startMs)) { continue; }
+            lastAdStartMs = Math.max(lastAdStartMs, startMs);
+            endMs = Math.max(endMs, startMs + dv * 1000);
+            // START-DATE identifies the ad — distinct ads start at distinct times.
+            // The caller unions these across the whole break, because `ads` above
+            // counts one window and a pod is disclosed one ad per poll: a single
+            // window says nothing about how much of the pod was ever marked.
+            starts.push(startStr);
+            // Twitch declares the WHOLE pod's length here, and we were never reading
+            // it: `seconds` above sums only the ads currently marked, which is one of
+            // five on a real midroll, so the tail was measured against a fifth of the
+            // pod. Confirmed on both captures (POD-LENGTH 1 / FILLED 30s, POD-LENGTH 5
+            // / FILLED 150s) and against a field log whose 3-ad pod ran 88.0s.
+            // This is NOT the podLength * 30 that v68.5.33 removed: that 30 was ours,
+            // this is Twitch's own number. Requires POD-POSITION=0, because the pod's
+            // start is that ad's START-DATE and deriving it from a later position would
+            // mean inventing a per-ad length -- exactly what v68.5.33 took out. Only
+            // position 0 has ever been seen marked, so the other case is unmeasured.
+            if (!line.includes('POD-POSITION="0"')) { continue; }
+            const filledIdx = line.indexOf('POD-FILLED-DURATION="');
+            const filledEnd = filledIdx !== -1 ? line.indexOf('"', filledIdx + 21) : -1;
+            if (filledEnd === -1) { continue; }
+            const fdv = parseFloat(line.slice(filledIdx + 21, filledEnd));
+            if (Number.isFinite(fdv) && fdv > 0 && startMs + fdv * 1000 > podEndMs) {
+                podEndMs = startMs + fdv * 1000;
+                podSeconds = fdv;
             }
         }
         // The playlist's return to live: the earliest "live" source that starts after the LAST
@@ -1269,9 +1299,11 @@ twitch-videoad.js text/javascript
         // says the playlist is live again, not that the break is over: a pod can continue
         // client-side after its stitched ads.
         let liveResumeMs = 0;
-        for (const ls of liveStarts) {
-            if (lastAdStartMs > 0 && ls > lastAdStartMs && (liveResumeMs === 0 || ls < liveResumeMs)) {
-                liveResumeMs = ls;
+        if (liveStarts) {
+            for (const liveStart of liveStarts) {
+                if (lastAdStartMs > 0 && liveStart > lastAdStartMs && (liveResumeMs === 0 || liveStart < liveResumeMs)) {
+                    liveResumeMs = liveStart;
+                }
             }
         }
         return { seconds: seconds, ads: ads, endMs: endMs, starts: starts,
@@ -1290,14 +1322,23 @@ twitch-videoad.js text/javascript
     // handed this playlist starts in live content rather than inside the ad. Twitch holds the ad
     // block in the window for ~15 polls after that marker; this is what lets a break end on it.
     function getLiveMarkerAdOver(textStr, minTrailingLive) {
+        if (typeof textStr !== 'string' || !textStr.includes('STREAM-SOURCE="live"')) {
+            return { over: false, liveResumeMs: 0, trailingLive: 0 };
+        }
         const liveResumeMs = getDeclaredAdWindow(textStr).liveResumeMs || 0;
         let trailingLive = 0;
         if (liveResumeMs > 0) {
-            const lines = textStr.split('\n');
-            for (let i = lines.length - 1; i >= 0; i--) {
-                if (!lines[i].startsWith('#EXTINF')) continue;
-                if (!lines[i].includes(',live')) break;
-                trailingLive++;
+            let lineEnd = textStr.length;
+            while (lineEnd > 0) {
+                const prevNewline = textStr.lastIndexOf('\n', lineEnd - 1);
+                const lineStart = prevNewline + 1;
+                if (textStr.startsWith('#EXTINF', lineStart)) {
+                    const line = textStr.slice(lineStart, lineEnd);
+                    if (!line.includes(',live')) { break; }
+                    trailingLive++;
+                }
+                if (prevNewline === -1) { break; }
+                lineEnd = prevNewline;
             }
         }
         return { over: liveResumeMs > 0 && trailingLive >= minTrailingLive, liveResumeMs: liveResumeMs, trailingLive: trailingLive };
@@ -1306,11 +1347,24 @@ twitch-videoad.js text/javascript
     // creative (`DCM|...`, `Amazon|...`). Twitch can drop the ad's DATERANGE while some of its
     // segments are still in the window, so they can outlive the marker hasAdTags looks for.
     function getHeldAdSegmentUrls(textStr) {
-        const lines = textStr.split('\n');
         const urls = [];
-        for (let i = 0; i < lines.length - 1; i++) {
-            if (lines[i].startsWith('#EXTINF') && !lines[i].includes(',live')) {
-                urls.push(lines[i + 1].trim());
+        const len = textStr.length;
+        let searchFrom = 0;
+        let extinfPos;
+        while ((extinfPos = textStr.indexOf('#EXTINF', searchFrom)) !== -1) {
+            if (extinfPos === 0 || textStr[extinfPos - 1] === '\n') {
+                const lineEnd = textStr.indexOf('\n', extinfPos + 7);
+                if (lineEnd === -1) { break; }
+                const extinfLine = textStr.slice(extinfPos, lineEnd);
+                if (!extinfLine.includes(',live')) {
+                    const urlStart = lineEnd + 1;
+                    let urlEnd = textStr.indexOf('\n', urlStart);
+                    if (urlEnd === -1) { urlEnd = len; }
+                    urls.push(textStr.slice(urlStart, urlEnd).trim());
+                }
+                searchFrom = lineEnd + 1;
+            } else {
+                searchFrom = extinfPos + 7;
             }
         }
         return urls;
@@ -1323,25 +1377,38 @@ twitch-videoad.js text/javascript
     // already has (checked against Twitch's own post-release playlists on every committed fixture).
     // Returns null when there is no held block to drop. Serialized into the worker blob.
     function earlyReleasePlaylist(textStr, minLive) {
-        if (typeof textStr !== 'string' || textStr.indexOf('#EXTINF') === -1) { return null; }
+        if (typeof textStr !== 'string') { return null; }
+        const lastExtinf = textStr.lastIndexOf('#EXTINF');
+        if (lastExtinf === -1) { return null; }
+        // Fast bail: if the trailing segment is not live, there is no releasable trailing live run.
+        if (lastExtinf === 0 || textStr[lastExtinf - 1] === '\n') {
+            const lastNewline = textStr.indexOf('\n', lastExtinf + 7);
+            const lastExtinfLine = textStr.slice(lastExtinf, lastNewline === -1 ? textStr.length : lastNewline);
+            if (!lastExtinfLine.includes(',live')) { return null; }
+        }
+        const seqIndex = textStr.indexOf('#EXT-X-MEDIA-SEQUENCE:');
+        if (seqIndex === -1) { return null; }
+        const seqFirstChar = textStr[seqIndex + 22] || '';
+        if (seqFirstChar < '0' || seqFirstChar > '9') { return null; }
+        const baseSeq = parseInt(textStr.slice(seqIndex + 22, seqIndex + 42), 10);
+        if (!Number.isFinite(baseSeq)) { return null; }
         const lines = textStr.split('\n');
         const segs = [];
         let blockStart = -1;
         for (let i = 0; i < lines.length; i++) {
-            const l = lines[i];
-            if (l.startsWith('#EXT-X-PROGRAM-DATE-TIME') || (l.startsWith('#EXT-X-DISCONTINUITY') && !l.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE'))) {
-                if (blockStart === -1) { blockStart = i; }
-            } else if (l.startsWith('#EXTINF')) {
-                segs.push({ start: blockStart === -1 ? i : blockStart, live: l.includes(',live'), secs: parseFloat(l.slice(8)) || 0 });
+            const line = lines[i];
+            if (!line.startsWith('#')) { continue; }
+            if (line.startsWith('#EXTINF')) {
+                segs.push({ start: blockStart === -1 ? i : blockStart, live: line.includes(',live'), secs: parseFloat(line.slice(8)) || 0 });
                 blockStart = -1;
+            } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME') || (line.startsWith('#EXT-X-DISCONTINUITY') && !line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE'))) {
+                if (blockStart === -1) { blockStart = i; }
             }
         }
         let firstTrailingLive = segs.length;
         while (firstTrailingLive > 0 && segs[firstTrailingLive - 1].live) { firstTrailingLive--; }
         const trailingLive = segs.length - firstTrailingLive;
         if (firstTrailingLive === 0 || trailingLive < minLive) { return null; }
-        const seqMatch = textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
-        if (!seqMatch) { return null; }
         const dropped = firstTrailingLive;
         let droppedSecs = 0;
         for (let k = 0; k < dropped; k++) { droppedSecs += segs[k].secs; }
@@ -1349,33 +1416,40 @@ twitch-videoad.js text/javascript
         const firstSegLine = segs[0].start;
         const out = [];
         for (let i = 0; i < lines.length; i++) {
-            const l = lines[i];
+            const line = lines[i];
             if (i < firstSegLine) {
-                if (l.startsWith('#EXT-X-MEDIA-SEQUENCE:')) { out.push('#EXT-X-MEDIA-SEQUENCE:' + (Number(seqMatch[1]) + dropped)); continue; }
-                if (l.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:')) {
-                    const elapsed = parseFloat(l.slice(27));
-                    out.push(Number.isFinite(elapsed) ? '#EXT-X-TWITCH-ELAPSED-SECS:' + Number((elapsed + droppedSecs).toFixed(3)) : l);
+                if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) { out.push('#EXT-X-MEDIA-SEQUENCE:' + (baseSeq + dropped)); continue; }
+                if (line.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:')) {
+                    const elapsed = parseFloat(line.slice(27));
+                    out.push(Number.isFinite(elapsed) ? '#EXT-X-TWITCH-ELAPSED-SECS:' + Number((elapsed + droppedSecs).toFixed(3)) : line);
                     continue;
                 }
-                if (l.startsWith('#EXT-X-START:')) { continue; }
-                if (l.startsWith('#EXT-X-DATERANGE') && /CLASS="twitch-(stitched-ad|ad-quartile|maf-ad)"/.test(l)) { continue; }
-                if (l.startsWith('#EXT-X-DATERANGE') && l.includes('CLASS="twitch-stream-source"') && !l.includes('STREAM-SOURCE="live"')) { continue; }
-                out.push(l);
+                if (line.startsWith('#EXT-X-START:')) { continue; }
+                if (line.startsWith('#EXT-X-DATERANGE')) {
+                    const classPos = line.indexOf('CLASS="twitch-');
+                    if (classPos !== -1) {
+                        const suffix = classPos + 14;
+                        if (line.startsWith('stitched-ad"', suffix) || line.startsWith('ad-quartile"', suffix) || line.startsWith('maf-ad"', suffix)) { continue; }
+                        if (line.startsWith('stream-source"', suffix) && !line.includes('STREAM-SOURCE="live"')) { continue; }
+                    }
+                }
+                out.push(line);
             } else if (i < keepFrom) {
-                if (l.startsWith('#EXT-X-DATERANGE') && l.includes('STREAM-SOURCE="live"')) { out.push(l); }
+                if (line.startsWith('#EXT-X-DATERANGE') && line.includes('STREAM-SOURCE="live"')) { out.push(line); }
             } else {
-                if (l.startsWith('#EXT-X-DISCONTINUITY') || l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE')) { continue; }
-                out.push(l);
+                if (line.startsWith('#EXT-X-DISCONTINUITY') || line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE')) { continue; }
+                out.push(line);
             }
         }
-        return { text: out.join('\n'), dropped: dropped, trailingLive: trailingLive, fromSeq: Number(seqMatch[1]), toSeq: Number(seqMatch[1]) + dropped };
+        return { text: out.join('\n'), dropped: dropped, trailingLive: trailingLive, fromSeq: baseSeq, toSeq: baseSeq + dropped };
     }
     function applyEarlyAdRelease(textStr, streamInfo, source) {
         const gate = (getDeclaredAdWindow(textStr).liveResumeMs || 0) > 0;
         if (!gate && !streamInfo.EarlyReleasedSources.has(source)) { return textStr; }
         const rel = earlyReleasePlaylist(textStr, EarlyReleaseMinLive);
         if (!rel) { return textStr; }
-        for (const u of getHeldAdSegmentUrls(textStr)) { AdSegmentCache.set(u, Date.now()); }
+        const now = Date.now();
+        for (const u of getHeldAdSegmentUrls(textStr)) { AdSegmentCache.set(u, now); }
         if (!streamInfo.EarlyReleasedSources.has(source)) {
             streamInfo.EarlyReleasedSources.add(source);
             console.log('[AD DEBUG] Early release (EarlyAdRelease): dropped ' + rel.dropped + ' held segment(s) from the ' + (source === 'main' ? 'main' : source + ' backup') + ' playlist, ' + rel.trailingLive + ' live segment(s) now first; MEDIA-SEQUENCE ' + rel.fromSeq + ' -> ' + rel.toSeq);
@@ -1418,10 +1492,20 @@ twitch-videoad.js text/javascript
     }
     function getPlaylistEdgeMs(textStr) {
         if (typeof textStr !== 'string') { return 0; }
-        const all = textStr.match(/#EXT-X-PROGRAM-DATE-TIME:(\S+)/g);
-        if (!all || !all.length) { return 0; }
-        const last = all[all.length - 1].slice('#EXT-X-PROGRAM-DATE-TIME:'.length);
-        const ms = Date.parse(last);
+        const pdtPos = textStr.lastIndexOf('#EXT-X-PROGRAM-DATE-TIME:');
+        if (pdtPos === -1) { return 0; }
+        const valueStart = pdtPos + 25;
+        const lineEnd = textStr.indexOf('\n', valueStart);
+        const raw = textStr.slice(valueStart, lineEnd === -1 ? textStr.length : lineEnd).trim();
+        const spaceIdx = raw.indexOf(' ');
+        const token = spaceIdx === -1 ? raw : raw.slice(0, spaceIdx);
+        if (!token) {
+            const all = textStr.match(/#EXT-X-PROGRAM-DATE-TIME:(\S+)/g);
+            if (!all || !all.length) { return 0; }
+            const fallbackMs = Date.parse(all[all.length - 1].slice(25));
+            return Number.isFinite(fallbackMs) ? fallbackMs : 0;
+        }
+        const ms = Date.parse(token);
         return Number.isFinite(ms) ? ms : 0;
     }
     function getServerTimeFromM3u8(encodingsM3u8) {
@@ -1439,7 +1523,28 @@ twitch-videoad.js text/javascript
         return newServerTime ? encodingsM3u8.replace(/(SERVER-TIME=")[0-9.]+"/, `SERVER-TIME="${newServerTime}"`) : encodingsM3u8;
     }
     function hasAdTags(textStr) {
-        return AdSignifiers.some((s) => s && textStr.includes(s));
+        const list = AdSignifiers;
+        const len = list.length;
+        if (len === 0) { return false; }
+        let re = hasAdTags._re;
+        let cache = hasAdTags._cache;
+        let same = cache !== undefined && cache.length === len;
+        if (same) {
+            for (let i = 0; i < len; i++) {
+                if (cache[i] !== list[i]) { same = false; break; }
+            }
+        }
+        if (!same) {
+            cache = list.slice();
+            const parts = [];
+            for (const sig of cache) {
+                if (sig) { parts.push(String(sig).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')); }
+            }
+            re = parts.length > 0 ? new RegExp(parts.join('|')) : null;
+            hasAdTags._cache = cache;
+            hasAdTags._re = re;
+        }
+        return re !== null && re.test(textStr);
     }
     // Spoof ad completion events to Twitch's backend to clear the ad state
     function notifyAdComplete(textStr, streamInfo) {
@@ -1556,42 +1661,200 @@ twitch-videoad.js text/javascript
     }
     // Remove ad segments from an m3u8 playlist and cache their URLs for replacement
     function stripAdSegments(textStr, stripAllSegments, streamInfo, isEnhancedPlaylist) {
-        // Cache entries record whether they came from an enhanced-codec (HEVC/AV1) playlist:
-        // the fetch hook must not answer those with the AVC BLANK_MP4 (error 4000).
-        // Swept ',live' segments (stripAllSegments / AllSegmentsAreAdSegments / inCueOut) are
-        // NOT marked enhanced: the all-stripped recovery block re-injects those same URLs as
-        // clean content, and 403ing them would turn recovery into a run of network errors.
-        // They keep the pre-existing blank-injection behavior instead.
-        const cacheEntry = (isSweptLiveSegment) => ({ t: Date.now(), enh: isEnhancedPlaylist === true && !isSweptLiveSegment });
+        const now = Date.now();
+        const cacheEntry = (isSweptLiveSegment) => ({ t: now, enh: isEnhancedPlaylist === true && !isSweptLiveSegment });
+        const adCache = AdSegmentCache;
+        const allAreAds = AllSegmentsAreAdSegments;
         let hasStrippedAdSegments = false;
         let inCueOut = false;
+        let modified = false;
+        let mediaSeq = NaN;
+        let mediaSeqIdx = -1;
         const liveSegments = [];
-        const lines = textStr.split(/\r?\n/);
-        const newAdUrl = 'https://twitch.tv';
-        // Log ad tracking attribute names once per stream (helps identify new beacons)
-        if (!streamInfo.HasLoggedAdAttributes) {
-            const adAttrs = textStr.match(/X-TV-TWITCH-AD[A-Z-]*(?==")/g);
-            if (adAttrs && adAttrs.length > 0) {
-                streamInfo.HasLoggedAdAttributes = true;
-                console.log('[AD DEBUG] Ad tracking attributes seen: ' + [...new Set(adAttrs)].join(', '));
+        let prefetchIndices = null;
+        const lines = textStr.split('\n');
+        const lineCount = lines.length;
+        // Cache a single compiled RegExp for AdSegmentURLPatterns on this function (worker-safe,
+        // invalidated on array change) to avoid per-segment closure allocation.
+        const urlPatterns = AdSegmentURLPatterns;
+        const patternCount = urlPatterns ? urlPatterns.length : 0;
+        let urlRe = stripAdSegments._urlRe;
+        let urlCache = stripAdSegments._urlCache;
+        let patternsMatch = urlCache !== undefined && urlCache.length === patternCount;
+        if (patternsMatch) {
+            for (let p = 0; p < patternCount; p++) {
+                if (urlCache[p] !== urlPatterns[p]) { patternsMatch = false; break; }
             }
         }
-        // Log potential ad markers that aren't in AdSignifiers (candidates for future inclusion)
-        if (!streamInfo.HasLoggedUnknownSignifiers) {
-            const candidates = new Set();
-            let sm;
-            const classRe = /EXT-X-DATERANGE:[^\n]*CLASS="(twitch-[^"]+)"/g;
-            while ((sm = classRe.exec(textStr)) !== null) {
-                candidates.add('EXT-X-DATERANGE:CLASS="' + sm[1] + '"');
+        if (!patternsMatch) {
+            urlCache = urlPatterns ? urlPatterns.slice() : [];
+            const parts = [];
+            for (const pat of urlCache) {
+                if (pat) { parts.push(String(pat).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')); }
             }
-            const tagRe = /(SCTE35-[A-Z-]+|EXT-X-CUE-[A-Z-]+)/g;
-            while ((sm = tagRe.exec(textStr)) !== null) {
-                candidates.add(sm[1]);
+            urlRe = parts.length > 0 ? new RegExp(parts.join('|')) : null;
+            stripAdSegments._urlCache = urlCache;
+            stripAdSegments._urlRe = urlRe;
+        }
+        const needAdAttrs = !streamInfo.HasLoggedAdAttributes;
+        const needUnknownSigs = !streamInfo.HasLoggedUnknownSignifiers;
+        let adAttrsSeen = null;
+        let unknownCandidates = null;
+        for (let i = 0; i < lineCount; i++) {
+            let line = lines[i];
+            if (!line) { continue; }
+            if (line.endsWith('\r')) {
+                line = line.slice(0, -1);
+                lines[i] = line;
+                modified = true;
+                if (!line) { continue; }
             }
-            // Substring check (not exact): a candidate is "known" if any AdSignifier
-            // appears within it. This handles prefix signifiers like 'twitch-stitched'
-            // covering 'EXT-X-DATERANGE:CLASS="twitch-stitched-ad"' etc.
-            const unknown = [...candidates].filter(c =>
+            if (line.startsWith('#EXTINF')) {
+                if (i < lineCount - 1) {
+                    let segmentUrl = lines[i + 1];
+                    if (segmentUrl.endsWith('\r')) {
+                        segmentUrl = segmentUrl.slice(0, -1);
+                        lines[i + 1] = segmentUrl;
+                        modified = true;
+                    }
+                    const isLiveSegment = line.includes(',live');
+                    if (!isLiveSegment || stripAllSegments || allAreAds || inCueOut) {
+                        if (!adCache.has(segmentUrl)) { streamInfo.NumStrippedAdSegments++; }
+                        adCache.set(segmentUrl, cacheEntry(isLiveSegment));
+                        hasStrippedAdSegments = true;
+                    } else if (urlRe !== null && urlRe.test(segmentUrl)) {
+                        console.log('[AD DEBUG] Ad segment detected via URL pattern: ' + segmentUrl);
+                        adCache.set(segmentUrl, cacheEntry(false));
+                        hasStrippedAdSegments = true;
+                        streamInfo.NumStrippedAdSegments++;
+                    } else if (isLiveSegment) {
+                        liveSegments.push({ extinf: line, url: segmentUrl });
+                    }
+                    if (!segmentUrl.startsWith('#')) { i++; }
+                }
+                continue;
+            }
+            if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) { continue; }
+            // LL-HLS prefetch/preload hints can point at upcoming ad segments before any EXTINF
+            // line or ad signifier has materialized in the playlist. Detecting them here flips
+            // hasStrippedAdSegments on the first poll so the post-loop prefetch strip fires and
+            // prevents an ad flash via LL-HLS pre-fetch (ported from TTV-AB 52b41b4).
+            if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+                if (!prefetchIndices) { prefetchIndices = []; }
+                prefetchIndices.push(i);
+                const hintUrl = line.slice(23).trim();
+                if (hintUrl && (adCache.has(hintUrl) || (urlRe !== null && urlRe.test(hintUrl)))) {
+                    adCache.set(hintUrl, cacheEntry(false));
+                    hasStrippedAdSegments = true;
+                }
+                continue;
+            }
+            if (line.startsWith('#EXT-X-PRELOAD-HINT:')) {
+                if (!prefetchIndices) { prefetchIndices = []; }
+                prefetchIndices.push(i);
+                const uriPos = line.indexOf('URI="');
+                const uriEnd = uriPos !== -1 ? line.indexOf('"', uriPos + 5) : -1;
+                const hintUrl = uriEnd !== -1 ? line.slice(uriPos + 5, uriEnd) : '';
+                if (hintUrl && (adCache.has(hintUrl) || (urlRe !== null && urlRe.test(hintUrl)))) {
+                    adCache.set(hintUrl, cacheEntry(false));
+                    hasStrippedAdSegments = true;
+                }
+                continue;
+            }
+            // LL-HLS part: URI is inline as an attribute. Strip if it matches a known ad URL
+            // (already cached from a parallel EXTINF strip or matching AdSegmentURLPatterns).
+            if (line.startsWith('#EXT-X-PART:')) {
+                const uriPos = line.indexOf('URI="');
+                const uriEnd = uriPos !== -1 ? line.indexOf('"', uriPos + 5) : -1;
+                const partUri = uriEnd !== -1 ? line.slice(uriPos + 5, uriEnd) : '';
+                if (partUri && (adCache.has(partUri) || (urlRe !== null && urlRe.test(partUri)))) {
+                    adCache.set(partUri, cacheEntry(false));
+                    lines[i] = '';
+                    modified = true;
+                    hasStrippedAdSegments = true;
+                }
+                continue;
+            }
+            if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
+                if (mediaSeqIdx === -1) {
+                    const parsedSeq = parseInt(line.slice(22), 10);
+                    if (!isNaN(parsedSeq)) { mediaSeq = parsedSeq; }
+                    mediaSeqIdx = i;
+                }
+                continue;
+            }
+            // Skip plain URL lines that were not preceded by #EXTINF
+            if (!line.startsWith('#') && !line.startsWith('X-') && !line.startsWith('ADVERIFICATIONS="') && !line.startsWith('SCTE35-') && !line.startsWith('EXT-X-CUE-')) {
+                continue;
+            }
+            // Track SCTE-35 CUE-OUT/CUE-IN ad boundaries
+            if (line.includes('EXT-X-CUE-OUT')) {
+                if (!inCueOut) { console.log('[AD DEBUG] SCTE-35 CUE-OUT — ad boundary entered'); }
+                inCueOut = true;
+            } else if (line.includes('EXT-X-CUE-IN')) {
+                if (inCueOut) { console.log('[AD DEBUG] SCTE-35 CUE-IN — ad boundary exited'); }
+                inCueOut = false;
+            }
+            // ADVERIFICATIONS is base64 JSON carrying the verification vendors and their tracking
+            // beacons, which the -URL rewrite cannot reach. Replace it with a valid empty list
+            // (base64 of {"Verification":[]}) via indexOf slice loop (zero regex backtracking) so
+            // the subsequent tracking-URL rewrite runs on ~1 KiB instead of ~9.7 KiB.
+            if (line.includes('ADVERIFICATIONS="')) {
+                let rebuilt = '';
+                let searchFrom = 0;
+                let attrPos;
+                while ((attrPos = line.indexOf('ADVERIFICATIONS="', searchFrom)) !== -1) {
+                    const valStart = attrPos + 17;
+                    const valEnd = line.indexOf('"', valStart);
+                    if (valEnd === -1) { break; }
+                    rebuilt += line.slice(searchFrom, valStart) + 'eyJWZXJpZmljYXRpb24iOltdfQ==';
+                    searchFrom = valEnd;
+                }
+                if (searchFrom > 0) {
+                    line = rebuilt + line.slice(searchFrom);
+                    lines[i] = line;
+                    modified = true;
+                }
+            }
+            // Remove tracking urls which appear in the overlay UI (guarded by the regex's literal prefix)
+            if (line.includes('X-TV-TWITCH-AD')) {
+                if (line.indexOf('-URL') !== -1) { const rewritten = line.replaceAll(TwitchAdUrlRewriteRegex, '$1https://twitch.tv$2'); if (rewritten !== line) { line = rewritten; lines[i] = line; modified = true; } }
+                if (needAdAttrs) {
+                    const attrMatches = line.match(/X-TV-TWITCH-AD[A-Z-]*(?==")/g);
+                    if (attrMatches) {
+                        if (!adAttrsSeen) { adAttrsSeen = new Set(); }
+                        for (const attr of attrMatches) { adAttrsSeen.add(attr); }
+                    }
+                }
+            }
+            if (needUnknownSigs) {
+                if (line.startsWith('#EXT-X-DATERANGE:')) {
+                    const classPos = line.indexOf('CLASS="twitch-');
+                    if (classPos !== -1) {
+                        const classEnd = line.indexOf('"', classPos + 7);
+                        if (classEnd !== -1) {
+                            if (!unknownCandidates) { unknownCandidates = new Set(); }
+                            unknownCandidates.add('EXT-X-DATERANGE:CLASS="' + line.slice(classPos + 7, classEnd) + '"');
+                        }
+                    }
+                }
+                if (line.includes('SCTE35-') || line.includes('EXT-X-CUE-')) {
+                    const tagMatches = line.match(/SCTE35-[A-Z-]+|EXT-X-CUE-[A-Z-]+/g);
+                    if (tagMatches) {
+                        if (!unknownCandidates) { unknownCandidates = new Set(); }
+                        for (const tag of tagMatches) { unknownCandidates.add(tag); }
+                    }
+                }
+            }
+        }
+        // One-shot diagnostics collected during pass 1 (ad tracking attributes & unknown signifier candidates)
+        if (adAttrsSeen && adAttrsSeen.size > 0) {
+            streamInfo.HasLoggedAdAttributes = true;
+            console.log('[AD DEBUG] Ad tracking attributes seen: ' + [...adAttrsSeen].join(', '));
+        }
+        if (unknownCandidates && unknownCandidates.size > 0) {
+            // Substring check handles prefix signifiers like 'twitch-stitched' covering 'twitch-stitched-ad'.
+            const unknown = [...unknownCandidates].filter(c =>
                 !AdSignifiers.some(s => s && c.includes(s)) &&
                 !KnownNonAdSignifiers.some(s => s && c.includes(s))
             );
@@ -1600,83 +1863,16 @@ twitch-videoad.js text/javascript
                 console.log('[AD DEBUG] Potential ad markers seen but not in AdSignifiers: ' + unknown.join(', ') + ' (candidates for future inclusion)');
             }
         }
-        for (let i = 0; i < lines.length; i++) {
-            let line = lines[i];
-            // Track SCTE-35 CUE-OUT/CUE-IN ad boundaries
-            if (line.includes('EXT-X-CUE-OUT')) {
-                if (!inCueOut) {
-                    console.log('[AD DEBUG] SCTE-35 CUE-OUT — ad boundary entered');
-                }
-                inCueOut = true;
-            } else if (line.includes('EXT-X-CUE-IN')) {
-                if (inCueOut) {
-                    console.log('[AD DEBUG] SCTE-35 CUE-IN — ad boundary exited');
-                }
-                inCueOut = false;
-            }
-            // Remove tracking urls which appear in the overlay UI
-            if (line.includes('X-TV-TWITCH-AD')) { lines[i] = line.replaceAll(TwitchAdUrlRewriteRegex, `$1${newAdUrl}$2`); }
-            // ADVERIFICATIONS: base64 {"Verification":[]}, valid but empty (the -URL rewrite cannot reach it).
-            if (line.includes('ADVERIFICATIONS=')) {
-                lines[i] = lines[i].replace(/([A-Z0-9-]*ADVERIFICATIONS=")[^"]*(")/g, '$1eyJWZXJpZmljYXRpb24iOltdfQ==$2');
-            }
-            const isLiveSegment = line.includes(',live');
-            if (i < lines.length - 1 && line.startsWith('#EXTINF') && (!isLiveSegment || stripAllSegments || AllSegmentsAreAdSegments || inCueOut)) {
-                const segmentUrl = lines[i + 1];
-                if (!AdSegmentCache.has(segmentUrl)) {
-                    streamInfo.NumStrippedAdSegments++;
-                }
-                AdSegmentCache.set(segmentUrl, cacheEntry(isLiveSegment));
-                hasStrippedAdSegments = true;
-            } else if (i < lines.length - 1 && line.startsWith('#EXTINF') && AdSegmentURLPatterns.some((p) => lines[i + 1].includes(p))) {
-                console.log('[AD DEBUG] Ad segment detected via URL pattern: ' + lines[i + 1]);
-                AdSegmentCache.set(lines[i + 1], cacheEntry(false));
-                hasStrippedAdSegments = true;
-                streamInfo.NumStrippedAdSegments++;
-            } else if (i < lines.length - 1 && line.startsWith('#EXTINF') && isLiveSegment) {
-                liveSegments.push({ extinf: line, url: lines[i + 1] });
-            } else if (line.startsWith('#EXT-X-PART:')) {
-                // LL-HLS part: URI is inline as an attribute. Strip if it matches a known
-                // ad URL (already in cache from a parallel EXTINF strip, or matches a URL pattern).
-                // Without this, the player may use the parts path to fetch ad media via low-latency.
-                const partUriMatch = line.match(UriAttributeRegex);
-                const partUri = partUriMatch ? partUriMatch[1] : '';
-                if (partUri && (AdSegmentCache.has(partUri) || AdSegmentURLPatterns.some((p) => partUri.includes(p)))) {
-                    AdSegmentCache.set(partUri, cacheEntry(false));
-                    lines[i] = '';
-                    hasStrippedAdSegments = true;
-                }
-            } else if (line.startsWith('#EXT-X-TWITCH-PREFETCH:') || line.startsWith('#EXT-X-PRELOAD-HINT:')) {
-                // LL-HLS prefetch/preload hints can point at upcoming ad segments before any
-                // EXTINF line or ad signifier has materialized in the playlist. Detect here so
-                // hasStrippedAdSegments flips on the first poll and the post-loop unconditional
-                // prefetch strip fires. Ported from TTV-AB 52b41b4.
-                let hintUrl = '';
-                if (line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
-                    hintUrl = line.substring('#EXT-X-TWITCH-PREFETCH:'.length).trim();
-                } else {
-                    const hintMatch = line.match(UriAttributeRegex);
-                    hintUrl = hintMatch ? hintMatch[1] : '';
-                }
-                if (hintUrl && (AdSegmentCache.has(hintUrl) || AdSegmentURLPatterns.some((p) => hintUrl.includes(p)))) {
-                    AdSegmentCache.set(hintUrl, cacheEntry(false));
-                    hasStrippedAdSegments = true;
-                }
-            }
-        }
-        // Moved out of the per-line loop: a per-line scan for any signifier is
-        // semantically equivalent to a single full-text scan, since the check has
-        // no line-level state — it just flips hasStrippedAdSegments = true on first
-        // match. One scan instead of N_lines * N_signifiers scans (~100x fewer
-        // includes() calls on a typical 100-line m3u8).
+        // Single full-text signifier scan when no segment/tag already tripped hasStrippedAdSegments
         if (!hasStrippedAdSegments && hasAdTags(textStr)) {
             hasStrippedAdSegments = true;
         }
         if (hasStrippedAdSegments) {
-            for (let i = 0; i < lines.length; i++) {
-                // No low latency during ads (otherwise it's possible for the player to prefetch and display ad segments)
-                if (lines[i].startsWith('#EXT-X-TWITCH-PREFETCH:') || lines[i].startsWith('#EXT-X-PRELOAD-HINT:')) {
-                    lines[i] = '';
+            // No low latency during ads (otherwise the player can prefetch and display ad segments)
+            if (prefetchIndices) {
+                for (const prefetchIdx of prefetchIndices) {
+                    lines[prefetchIdx] = '';
+                    modified = true;
                 }
             }
         } else {
@@ -1685,45 +1881,35 @@ twitch-videoad.js text/javascript
         // Cache live segments for recovery (plus the MEDIA-SEQUENCE of the oldest cached segment,
         // so the player accepts injected recovery segments as the correct position in the stream)
         if (liveSegments.length > 0) {
-            streamInfo.RecoverySegments = liveSegments.slice(-6);
-            streamInfo.RecoverySegmentsAt = Date.now();
-            const seq = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1]);
-            if (!isNaN(seq)) {
-                streamInfo.RecoveryStartSeq = seq + Math.max(0, liveSegments.length - streamInfo.RecoverySegments.length);
+            streamInfo.RecoverySegments = liveSegments.length > 6 ? liveSegments.slice(-6) : liveSegments;
+            streamInfo.RecoverySegmentsAt = now;
+            if (!isNaN(mediaSeq)) {
+                streamInfo.RecoveryStartSeq = mediaSeq + Math.max(0, liveSegments.length - streamInfo.RecoverySegments.length);
             }
         }
         // If all segments were stripped, try to prevent black screen via recovery content.
         // Prefer the full-playlist snapshot from a recent non-ad poll (mirrors TTV-AB
-        // LastCleanNativeM3U8 approach) — gives the player 4-6 live segments worth of
-        // content vs the thin per-segment recovery cache. Falls back to the per-segment
-        // cache if the snapshot is stale or missing.
+        // LastCleanNativeM3U8 approach); fall back to the per-segment cache if stale or missing.
         if (hasStrippedAdSegments && liveSegments.length === 0) {
             streamInfo.ConsecutiveAllStrippedPolls = (streamInfo.ConsecutiveAllStrippedPolls || 0) + 1;
             streamInfo.TotalAllStrippedPolls = (streamInfo.TotalAllStrippedPolls || 0) + 1;
-            if (!streamInfo.FreezeStartedAt) streamInfo.FreezeStartedAt = Date.now();
+            if (!streamInfo.FreezeStartedAt) streamInfo.FreezeStartedAt = now;
             // Primary: fresh full-playlist snapshot (< 1.5s old, must not itself contain ad markers)
-            const snapshotAge = streamInfo.LastCleanNativePlaylistAt ? (Date.now() - streamInfo.LastCleanNativePlaylistAt) : Infinity;
-            // Post-ad re-entry guard (mirrors TTV-AB v9.1.3): on a consecutive break that re-enters
-            // within the 8s post-ad reload window, the snapshot can straddle the end-of-break reload
-            // boundary and replay stale content from the previous cycle. Skip it and fall through to
-            // the per-segment recovery cache, which is rebuilt from the current break's polls.
-            const recentReloadReentry = streamInfo.LastPlayerReload && (Date.now() - streamInfo.LastPlayerReload) < 8000;
-            // Main held through the ad: serve the blanked playlist as Twitch numbered it. Both fallbacks below
-            // change the numbering, and a replay lowers MEDIA-SEQUENCE under the player.
+            const snapshotAge = streamInfo.LastCleanNativePlaylistAt ? (now - streamInfo.LastCleanNativePlaylistAt) : Infinity;
+            // Post-ad re-entry guard (mirrors TTV-AB v9.1.3): within the 8s post-ad reload window,
+            // the snapshot can straddle the reload boundary and replay stale content from the prior cycle.
+            const recentReloadReentry = streamInfo.LastPlayerReload && (now - streamInfo.LastPlayerReload) < 8000;
+            // Main held through the ad: serve the blanked playlist as Twitch numbered it. Both
+            // fallbacks below change the numbering, and a replay lowers MEDIA-SEQUENCE under the player.
             const mainHeldForAds = streamInfo.MainHeldForAdsAt > 0;
             if (!mainHeldForAds && streamInfo.LastCleanNativeM3U8 && snapshotAge <= 1500 && !recentReloadReentry && !hasAdTags(streamInfo.LastCleanNativeM3U8)) {
                 console.log('[AD DEBUG] All segments stripped — reusing last clean native playlist (' + snapshotAge + 'ms old)');
                 streamInfo.IsStrippingAdSegments = hasStrippedAdSegments;
                 return streamInfo.LastCleanNativeM3U8;
             }
-            // Fallback: per-segment recovery cache (existing behavior)
-            // Never replay a stale cache. It is only refilled by ad polls that still carry a live
-            // segment and was never cleared, so an all-ad poll could replay segments cached in a
-            // break hours earlier: their URLs answer 403 and the player shows Error #2000. 30s is
-            // the fork's field-tested bound. An unstamped cache (0) counts as stale. With nothing
-            // left the cache reads as thin, which brings the early reload forward -- the right
-            // response when there is nothing valid to replay. (xBandaku/TwitchAdSolutions 4ed37b8.)
-            const recoveryAgeMs = Date.now() - (streamInfo.RecoverySegmentsAt || 0);
+            // Fallback: per-segment recovery cache. Never replay segments > 30s old (URLs answer 403
+            // and trigger Error #2000; xBandaku/TwitchAdSolutions 4ed37b8). An unstamped cache (0) is stale.
+            const recoveryAgeMs = now - (streamInfo.RecoverySegmentsAt || 0);
             if (streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0 && recoveryAgeMs > 30000) {
                 console.log('[AD DEBUG] Recovery segments are ' + Math.round(recoveryAgeMs / 1000) + 's old — not replaying them (segments that old no longer load)');
                 streamInfo.RecoverySegments = [];
@@ -1731,49 +1917,43 @@ twitch-videoad.js text/javascript
             }
             if (!mainHeldForAds && streamInfo.RecoverySegments && streamInfo.RecoverySegments.length > 0) {
                 console.log('[AD DEBUG] All segments stripped — restoring ' + streamInfo.RecoverySegments.length + ' recovery segments');
-                if (streamInfo.RecoveryStartSeq !== undefined) {
-                    for (let j = 0; j < lines.length; j++) {
-                        if (lines[j].startsWith('#EXT-X-MEDIA-SEQUENCE:')) {
-                            lines[j] = '#EXT-X-MEDIA-SEQUENCE:' + streamInfo.RecoveryStartSeq;
-                            break;
-                        }
-                    }
+                if (streamInfo.RecoveryStartSeq !== undefined && mediaSeqIdx !== -1) {
+                    lines[mediaSeqIdx] = '#EXT-X-MEDIA-SEQUENCE:' + streamInfo.RecoveryStartSeq;
                 }
-                for (let j = 0; j < streamInfo.RecoverySegments.length; j++) {
-                    lines.push(streamInfo.RecoverySegments[j].extinf);
-                    lines.push(streamInfo.RecoverySegments[j].url);
+                for (const seg of streamInfo.RecoverySegments) {
+                    lines.push(seg.extinf);
+                    lines.push(seg.url);
                 }
+                modified = true;
             }
         } else if (liveSegments.length > 0) {
             // Reset freeze counter when live segments are available
             streamInfo.ConsecutiveAllStrippedPolls = 0;
         }
         streamInfo.IsStrippingAdSegments = hasStrippedAdSegments;
-        const now = Date.now();
-        // Throttle cache prune to once per 60s. The 120s TTL gives plenty of headroom
-        // and scanning the full cache on every m3u8 poll adds up during heavy ad break
-        // sequences (LL-HLS can poll multiple times per second). Ported from TTV-AB.
+        // Throttle cache prune to once per 60s (120s TTL gives plenty of headroom under LL-HLS polling).
         if (!streamInfo.LastAdCachePruneAt || now - streamInfo.LastAdCachePruneAt > 60000) {
             streamInfo.LastAdCachePruneAt = now;
-            AdSegmentCache.forEach((value, key, map) => {
-                if (value.t < now - 120000) {
+            const expireBefore = now - 120000;
+            adCache.forEach((value, key, map) => {
+                if (value.t < expireBefore) {
                     map.delete(key);
                 }
             });
-            // FIFO bound — evict oldest 200 entries when size > 1000.
-            if (AdSegmentCache.size > 1000) {
+            // Bound cache growth on long sessions: when size > 1000, evict the oldest 200 entries (FIFO).
+            if (adCache.size > 1000) {
                 let evicted = 0;
-                for (const url of AdSegmentCache.keys()) {
-                    AdSegmentCache.delete(url);
+                for (const url of adCache.keys()) {
+                    adCache.delete(url);
                     if (++evicted >= 200) break;
                 }
                 if (!streamInfo.LoggedAdCacheSize1k) {
                     streamInfo.LoggedAdCacheSize1k = true;
-                    console.log('[AD DEBUG] AdSegmentCache exceeded 1000 entries — evicted oldest ' + evicted + ' (now ' + AdSegmentCache.size + ')');
+                    console.log('[AD DEBUG] AdSegmentCache exceeded 1000 entries — evicted oldest ' + evicted + ' (now ' + adCache.size + ')');
                 }
             }
         }
-        return lines.join('\n');
+        return modified ? lines.join('\n') : textStr;
     }
     // Video codec family from an m3u8 CODECS attribute (video codec is listed first).
     // 'hevc' and 'av1' are the "enhanced" families: splicing them against AVC media (or
@@ -1781,14 +1961,18 @@ twitch-videoad.js text/javascript
     // worker blob — must not reference outer-scope variables.
     function videoCodecFamily(codecs) {
         if (!codecs) return 'unknown';
-        // Scan every comma-separated entry rather than assuming the video codec is listed
-        // first — an audio-first CODECS value would otherwise silently classify 'unknown'.
-        const parts = String(codecs).toLowerCase().split(',');
-        for (let i = 0; i < parts.length; i++) {
-            const c = parts[i].trim();
-            if (c.startsWith('avc')) return 'avc';
-            if (c.startsWith('hev') || c.startsWith('hvc')) return 'hevc';
-            if (c.startsWith('av0')) return 'av1';
+        // Scan comma-separated entries without allocating a split array.
+        const raw = typeof codecs === 'string' ? codecs : String(codecs);
+        const len = raw.length;
+        let start = 0;
+        while (start < len) {
+            let comma = raw.indexOf(',', start);
+            if (comma === -1) { comma = len; }
+            const token = raw.slice(start, comma).trim().toLowerCase();
+            if (token.startsWith('avc')) return 'avc';
+            if (token.startsWith('hev') || token.startsWith('hvc')) return 'hevc';
+            if (token.startsWith('av0')) return 'av1';
+            start = comma + 1;
         }
         return 'unknown';
     }
@@ -1979,31 +2163,38 @@ twitch-videoad.js text/javascript
         }
     }
     function removeClientSideAdSlotMarkers(textStr) {
-        if (typeof textStr !== 'string' || !textStr.includes('twitch-maf-ad')) { return textStr; }
+        if (typeof textStr !== 'string' || textStr.indexOf('twitch-maf-ad') === -1) { return textStr; }
         // Media playlists only. A master playlist carries STREAM-INF and no EXTINF, and its
         // DATERANGE lines (session metadata) must survive untouched.
-        if (!textStr.includes('#EXTINF:') || textStr.includes('#EXT-X-STREAM-INF')) { return textStr; }
+        if (textStr.indexOf('#EXTINF:') === -1 || textStr.indexOf('#EXT-X-STREAM-INF') !== -1) { return textStr; }
         let removed = 0;
-        const out = textStr.replace(/^#EXT-X-DATERANGE:[^\r\n]*(?:\r?\n|$)/gm, (line) => {
-            if (line.indexOf('CLASS="twitch-maf-ad"') === -1) { return line; }
-            removed++;
-            return '';
-        });
+        let out = '';
+        let cursor = 0;
+        let searchFrom = 0;
+        const len = textStr.length;
+        let hit;
+        while ((hit = textStr.indexOf('CLASS="twitch-maf-ad"', searchFrom)) !== -1) {
+            const lineStart = hit === 0 ? 0 : textStr.lastIndexOf('\n', hit - 1) + 1;
+            let lineEnd = textStr.indexOf('\n', hit + 21);
+            if (lineEnd === -1) { lineEnd = len; } else { lineEnd++; }
+            if (lineStart >= cursor && textStr.startsWith('#EXT-X-DATERANGE:', lineStart)) {
+                out += textStr.slice(cursor, lineStart);
+                cursor = lineEnd;
+                removed++;
+            }
+            searchFrom = lineEnd;
+        }
         if (removed > 0) {
-            // First, then every 50th, with the running total — the same shape as
-            // countCsaiRequest. This replaces a once-per-30s dedupe written on the assumption
-            // that the marker only appears for an ad slot's duration. Field logs (2026-12-01)
-            // show it present on playlists for minutes at a time, including well outside any
-            // detected break, so a time-based window produced an unbounded two-lines-a-minute
-            // trickle while hiding the only interesting number: how many there actually are.
+            out += textStr.slice(cursor);
             // Function property, not an outer-scope variable — this runs in the worker.
             const before = removeClientSideAdSlotMarkers.count || 0;
             const total = (removeClientSideAdSlotMarkers.count = before + removed);
             if (before === 0 || Math.floor(before / 50) !== Math.floor(total / 50)) {
                 console.log('[AD DEBUG] Removed ' + removed + ' twitch-maf-ad DATERANGE marker(s) from the media playlist — stops Twitch shrinking the stream into a corner beside a blank ad area | ' + total + ' removed this session');
             }
+            return out;
         }
-        return out;
+        return textStr;
     }
     // Strip stitched-ad / ad-quartile / maf-ad / non-live twitch-stream-source DATERANGE lines
     // from media playlists we serve to the player. Keeping leftover CLASS="twitch-stitched-ad"
@@ -2013,26 +2204,61 @@ twitch-videoad.js text/javascript
     // before this. Preserves STREAM-SOURCE="live" and session metadata. Serialized into the
     // worker blob — must not reference outer-scope variables.
     function removeStitchedAdMarkers(textStr) {
-        if (typeof textStr !== 'string') { return textStr; }
-        if (!textStr.includes('#EXTINF:') || textStr.includes('#EXT-X-STREAM-INF')) { return textStr; }
-        if (!textStr.includes('twitch-stitched-ad') && !textStr.includes('twitch-ad-quartile') && !textStr.includes('twitch-maf-ad') && !textStr.includes('twitch-stream-source')) { return textStr; }
+        if (typeof textStr !== 'string' || !textStr.includes('#EXT-X-DATERANGE:') || !textStr.includes('#EXTINF:')) { return textStr; }
         let removed = 0;
-        const out = textStr.replace(/^#EXT-X-DATERANGE:[^\r\n]*(?:\r?\n|$)/gm, (line) => {
-            if (/CLASS="twitch-(?:stitched-ad|ad-quartile|maf-ad)"/.test(line)
-                || (line.indexOf('CLASS="twitch-stream-source"') !== -1 && line.indexOf('STREAM-SOURCE="live"') === -1)) {
-                removed++;
-                return '';
+        let out = '';
+        let cursor = 0;
+        let searchFrom = 0;
+        const len = textStr.length;
+        let lineStart;
+        while ((lineStart = textStr.indexOf('#EXT-X-DATERANGE:', searchFrom)) !== -1) {
+            if (lineStart !== 0 && textStr[lineStart - 1] !== '\n') {
+                searchFrom = lineStart + 17;
+                continue;
             }
-            return line;
-        });
+            const newlinePos = textStr.indexOf('\n', lineStart + 17);
+            const contentEnd = newlinePos === -1 ? len : newlinePos;
+            const nextLineStart = newlinePos === -1 ? len : newlinePos + 1;
+            const lineLen = contentEnd - lineStart;
+            let drop;
+            if (lineLen <= 512) {
+                const line = textStr.slice(lineStart, contentEnd);
+                drop = line.includes('CLASS="twitch-stitched-ad"')
+                    || line.includes('CLASS="twitch-ad-quartile"')
+                    || line.includes('CLASS="twitch-maf-ad"')
+                    || (line.includes('CLASS="twitch-stream-source"') && !line.includes('STREAM-SOURCE="live"'));
+            } else {
+                // On multi-KiB stitched-ad lines, check the header prefix first so we skip the ~8.6 KiB ADVERIFICATIONS blob.
+                const head = textStr.slice(lineStart, lineStart + 256);
+                drop = head.includes('CLASS="twitch-stitched-ad"') || head.includes('CLASS="twitch-ad-quartile"') || head.includes('CLASS="twitch-maf-ad"');
+                if (!drop) {
+                    const line = textStr.slice(lineStart, contentEnd);
+                    drop = line.includes('CLASS="twitch-stitched-ad"')
+                        || line.includes('CLASS="twitch-ad-quartile"')
+                        || line.includes('CLASS="twitch-maf-ad"')
+                        || (line.includes('CLASS="twitch-stream-source"') && !line.includes('STREAM-SOURCE="live"'));
+                }
+            }
+            if (drop) {
+                out += textStr.slice(cursor, lineStart);
+                cursor = nextLineStart;
+                removed++;
+            }
+            searchFrom = nextLineStart;
+        }
         if (removed > 0) {
+            out += textStr.slice(cursor);
+            // Master playlists carry #EXT-X-STREAM-INF and must survive untouched; checking the
+            // already-shrunk output avoids scanning ~8.6 KiB of dropped ADVERIFICATIONS on media polls.
+            if (out.includes('#EXT-X-STREAM-INF')) { return textStr; }
             const before = removeStitchedAdMarkers.count || 0;
             const total = (removeStitchedAdMarkers.count = before + removed);
             if (before === 0 || Math.floor(before / 50) !== Math.floor(total / 50)) {
                 console.log('[AD DEBUG] Removed ' + removed + ' stitched-ad/break DATERANGE marker(s) from the served playlist — prevents stale ad UI and player-hiding filters | ' + total + ' removed this session');
             }
+            return out;
         }
-        return out;
+        return textStr;
     }
     // A backup playlist belongs to a DIFFERENT session: when its text is handed to the player as
     // the response to the player's own media-playlist request, any relative URI in it resolves
@@ -2137,28 +2363,36 @@ twitch-videoad.js text/javascript
     // Returns (MEDIA-SEQUENCE - TWITCH-LIVE-SEQUENCE) for the newest live segment carrying a live sequence in textStr,
     // or null when none is present. Used to align backup playlists into main's sequence numbering. Worker-serialized.
     function getPlaylistLiveSeqDiff(textStr) {
-        if (typeof textStr !== 'string' || textStr.indexOf('#EXT-X-TWITCH-LIVE-SEQUENCE:') === -1) { return null; }
-        const seqMatch = textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
-        if (!seqMatch) { return null; }
-        let seq = parseInt(seqMatch[1], 10);
+        if (typeof textStr !== 'string' || !textStr.includes('#EXT-X-TWITCH-LIVE-SEQUENCE:')) { return null; }
+        const seqIndex = textStr.indexOf('#EXT-X-MEDIA-SEQUENCE:');
+        if (seqIndex === -1) { return null; }
+        const seqFirstChar = textStr[seqIndex + 22] || '';
+        if (seqFirstChar < '0' || seqFirstChar > '9') { return null; }
+        let seq = parseInt(textStr.slice(seqIndex + 22, seqIndex + 42), 10);
         if (!Number.isFinite(seq)) { return null; }
         let live = null;
         let diff = null;
-        const lines = textStr.split('\n');
-        for (let i = 0; i < lines.length; i++) {
-            const l = lines[i];
-            if (l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
-                const parsed = parseInt(l.slice(28), 10);
-                live = Number.isFinite(parsed) ? parsed : null;
-            } else if (l.startsWith('#EXTINF:')) {
-                if (l.includes(',live') && live !== null) {
-                    diff = seq - live;
-                    live++;
-                } else {
-                    live = null;
+        const len = textStr.length;
+        let lineStart = 0;
+        while (lineStart < len) {
+            let lineEnd = textStr.indexOf('\n', lineStart);
+            if (lineEnd === -1) { lineEnd = len; }
+            if (textStr[lineStart] === '#') {
+                if (textStr.startsWith('#EXTINF:', lineStart)) {
+                    const extinfLine = textStr.slice(lineStart, lineEnd);
+                    if (extinfLine.includes(',live') && live !== null) {
+                        diff = seq - live;
+                        live++;
+                    } else {
+                        live = null;
+                    }
+                    seq++;
+                } else if (textStr.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:', lineStart)) {
+                    const parsed = parseInt(textStr.slice(lineStart + 28, lineEnd), 10);
+                    live = Number.isFinite(parsed) ? parsed : null;
                 }
-                seq++;
             }
+            lineStart = lineEnd + 1;
         }
         return diff;
     }
@@ -2171,32 +2405,47 @@ twitch-videoad.js text/javascript
     // Returns { text, offset, dropped, fromSeq, toSeq, method } or null if alignment is not possible safely. Worker-serialized.
     function renumberBackupPlaylist(mainText, backupText, streamInfo, backupPlayerType, sessionKey, dryRun) {
         if (typeof mainText !== 'string' || typeof backupText !== 'string') { return null; }
-        const bSeqMatch = backupText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
-        if (!bSeqMatch) { return null; }
-        const bSeq = parseInt(bSeqMatch[1], 10);
+        const backupSeqIndex = backupText.indexOf('#EXT-X-MEDIA-SEQUENCE:');
+        if (backupSeqIndex === -1) { return null; }
+        const seqNumStart = backupSeqIndex + 22;
+        const firstDigit = backupText[seqNumStart] || '';
+        if (firstDigit < '0' || firstDigit > '9') { return null; }
+        const bSeq = parseInt(backupText.slice(seqNumStart, seqNumStart + 20), 10);
         if (!Number.isFinite(bSeq)) { return null; }
+        let seqNumEnd = seqNumStart;
+        while (seqNumEnd < backupText.length && backupText[seqNumEnd] >= '0' && backupText[seqNumEnd] <= '9') { seqNumEnd++; }
+        const minSeq = Math.max(0, streamInfo && Number.isFinite(streamInfo.LastServedMediaSeq) && streamInfo.LastServedMediaSeq >= 0 ? streamInfo.LastServedMediaSeq : 0);
+        const offsets = streamInfo && streamInfo.BackupSeqOffsets;
+        const locked = offsets && backupPlayerType ? offsets.get(backupPlayerType) : null;
+        // Fast path: locked session offset with no leading segment trim needed avoids splitting or parsing segments.
+        if (locked && locked.session === (sessionKey || '')) {
+            const lockedOffset = locked.offset;
+            if (!Number.isFinite(lockedOffset)) { return null; }
+            const lockedTarget = bSeq + lockedOffset;
+            if (lockedTarget >= minSeq) {
+                if (!backupText.includes('#EXTINF:')) { return null; }
+                if (lockedOffset === 0 || dryRun) {
+                    return { text: backupText, offset: lockedOffset, dropped: 0, fromSeq: bSeq, toSeq: lockedTarget, method: locked.method };
+                }
+                return {
+                    text: backupText.slice(0, seqNumStart) + lockedTarget + backupText.slice(seqNumEnd),
+                    offset: lockedOffset, dropped: 0, fromSeq: bSeq, toSeq: lockedTarget, method: locked.method
+                };
+            }
+        }
         const lines = backupText.split('\n');
         const segs = [];
         let blockStart = -1;
-        let curPdt = NaN;
+        let curPdtLine = '';
         let curLive = null;
         let bLiveDiff = null;
         let headerHasLiveSeq = false;
         let seq = bSeq;
         for (let i = 0; i < lines.length; i++) {
-            const l = lines[i];
-            if (l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
-                if (segs.length === 0 && blockStart === -1) { headerHasLiveSeq = true; }
-                const parsed = parseInt(l.slice(28), 10);
-                curLive = Number.isFinite(parsed) ? parsed : null;
-                if (segs.length > 0 && blockStart === -1) { blockStart = i; }
-            } else if (l.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
-                curPdt = Date.parse(l.slice(25).trim());
-                if (blockStart === -1) { blockStart = i; }
-            } else if (l.startsWith('#EXT-X-DISCONTINUITY') && !l.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE')) {
-                if (blockStart === -1) { blockStart = i; }
-            } else if (l.startsWith('#EXTINF:')) {
-                const isLive = l.includes(',live');
+            const line = lines[i];
+            if (!line.startsWith('#')) { continue; }
+            if (line.startsWith('#EXTINF:')) {
+                const isLive = line.includes(',live');
                 const segLive = isLive && curLive !== null ? curLive : null;
                 if (segLive !== null) {
                     bLiveDiff = seq - segLive;
@@ -2204,17 +2453,24 @@ twitch-videoad.js text/javascript
                 } else {
                     curLive = null;
                 }
-                const dur = parseFloat(l.slice(8)) || 0;
-                segs.push({ start: blockStart === -1 ? i : blockStart, extinfLine: i, seq: seq, dur: dur, pdt: curPdt, live: isLive, liveSeq: segLive });
+                const dur = parseFloat(line.slice(8)) || 0;
+                segs.push({ start: blockStart === -1 ? i : blockStart, extinfLine: i, seq: seq, dur: dur, pdtLine: curPdtLine, pdt: NaN, live: isLive, liveSeq: segLive });
                 blockStart = -1;
-                curPdt = NaN;
+                curPdtLine = '';
                 seq++;
+            } else if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                curPdtLine = line;
+                if (blockStart === -1) { blockStart = i; }
+            } else if (line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
+                if (segs.length === 0 && blockStart === -1) { headerHasLiveSeq = true; }
+                const parsed = parseInt(line.slice(28), 10);
+                curLive = Number.isFinite(parsed) ? parsed : null;
+                if (segs.length > 0 && blockStart === -1) { blockStart = i; }
+            } else if (line.startsWith('#EXT-X-DISCONTINUITY') && !line.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE')) {
+                if (blockStart === -1) { blockStart = i; }
             }
         }
         if (segs.length === 0) { return null; }
-        const minSeq = Math.max(0, streamInfo && Number.isFinite(streamInfo.LastServedMediaSeq) && streamInfo.LastServedMediaSeq >= 0 ? streamInfo.LastServedMediaSeq : 0);
-        const offsets = streamInfo && streamInfo.BackupSeqOffsets;
-        const locked = offsets && backupPlayerType ? offsets.get(backupPlayerType) : null;
         let offset = null;
         let method = '';
         let newlyLocked = false;
@@ -2233,46 +2489,65 @@ twitch-videoad.js text/javascript
                 }
             }
             // Priority 2: PROGRAM-DATE-TIME alignment (cold preroll where main has no live segments yet).
+            // PDT strings are parsed lazily here so Priority 1 and locked-offset calls never pay Date.parse().
             if (offset === null) {
-                const mSeqMatch = mainText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
-                if (mSeqMatch) {
-                    let mSeq = parseInt(mSeqMatch[1], 10);
-                    let mPdt = NaN;
-                    let mainRef = null;
-                    const mLines = mainText.split('\n');
-                    for (let i = 0; i < mLines.length; i++) {
-                        const ml = mLines[i];
-                        if (ml.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
-                            mPdt = Date.parse(ml.slice(25).trim());
-                        } else if (ml.startsWith('#EXTINF:')) {
-                            if (Number.isFinite(mPdt)) { mainRef = { seq: mSeq, pdt: mPdt }; }
-                            mPdt = NaN;
-                            mSeq++;
+                const mainSeqIndex = mainText.indexOf('#EXT-X-MEDIA-SEQUENCE:');
+                if (mainSeqIndex !== -1) {
+                    const mainFirstDigit = mainText[mainSeqIndex + 22] || '';
+                    if (mainFirstDigit >= '0' && mainFirstDigit <= '9') {
+                        let mSeq = parseInt(mainText.slice(mainSeqIndex + 22, mainSeqIndex + 42), 10);
+                        const mainPdts = [];
+                        let curMainPdtStart = -1;
+                        let curMainPdtEnd = -1;
+                        const mainLen = mainText.length;
+                        let lineStart = 0;
+                        while (lineStart < mainLen) {
+                            let lineEnd = mainText.indexOf('\n', lineStart);
+                            if (lineEnd === -1) { lineEnd = mainLen; }
+                            if (mainText[lineStart] === '#') {
+                                if (mainText.startsWith('#EXT-X-PROGRAM-DATE-TIME:', lineStart)) {
+                                    curMainPdtStart = lineStart + 25;
+                                    curMainPdtEnd = lineEnd;
+                                } else if (mainText.startsWith('#EXTINF:', lineStart)) {
+                                    if (curMainPdtStart !== -1) {
+                                        mainPdts.push({ seq: mSeq, start: curMainPdtStart, end: curMainPdtEnd });
+                                    }
+                                    curMainPdtStart = -1;
+                                    mSeq++;
+                                }
+                            }
+                            lineStart = lineEnd + 1;
                         }
-                    }
-                    if (mainRef) {
-                        let near = null;
-                        for (let i = 0; i < segs.length; i++) {
-                            if (Number.isFinite(segs[i].pdt) && (!near || Math.abs(segs[i].pdt - mainRef.pdt) < Math.abs(near.pdt - mainRef.pdt))) {
-                                near = segs[i];
-                            }
+                        let mainRef = null;
+                        for (let k = mainPdts.length - 1; k >= 0; k--) {
+                            const parsedPdt = Date.parse(mainText.slice(mainPdts[k].start, mainPdts[k].end).trim());
+                            if (Number.isFinite(parsedPdt)) { mainRef = { seq: mainPdts[k].seq, pdt: parsedPdt }; break; }
                         }
-                        if (near && (near.pdt - mainRef.pdt) <= 60000) {
-                            let durSum = 0, durCount = 0;
-                            for (let i = 0; i < segs.length; i++) {
-                                if (segs[i].dur > 0) { durSum += segs[i].dur; durCount++; }
+                        if (mainRef) {
+                            let near = null;
+                            for (const seg of segs) {
+                                if (seg.pdtLine) {
+                                    seg.pdt = Date.parse(seg.pdtLine.slice(25).trim());
+                                }
+                                if (Number.isFinite(seg.pdt) && (!near || Math.abs(seg.pdt - mainRef.pdt) < Math.abs(near.pdt - mainRef.pdt))) {
+                                    near = seg;
+                                }
                             }
-                            const segDurMs = durCount > 0 ? Math.min(10000, Math.max(500, (durSum / durCount) * 1000)) : 2000;
-                            offset = mainRef.seq - near.seq + Math.round((near.pdt - mainRef.pdt) / segDurMs);
-                            // On a cold preroll (no prior served playlist above 0), keep at least min(3, segs.length)
-                            // segments at MEDIA-SEQUENCE:0 so the player can start decoding immediately.
-                            const bLastSeq = segs[segs.length - 1].seq;
-                            const minKeep = Math.min(3, segs.length);
-                            if (minSeq === 0 && (bLastSeq + offset) < (minKeep - 1)) {
-                                offset = (minKeep - 1) - bLastSeq;
+                            if (near && (near.pdt - mainRef.pdt) <= 60000) {
+                                let durSum = 0, durCount = 0;
+                                for (const seg of segs) {
+                                    if (seg.dur > 0) { durSum += seg.dur; durCount++; }
+                                }
+                                const segDurMs = durCount > 0 ? Math.min(10000, Math.max(500, (durSum / durCount) * 1000)) : 2000;
+                                offset = mainRef.seq - near.seq + Math.round((near.pdt - mainRef.pdt) / segDurMs);
+                                const bLastSeq = segs[segs.length - 1].seq;
+                                const minKeep = Math.min(3, segs.length);
+                                if (minSeq === 0 && (bLastSeq + offset) < (minKeep - 1)) {
+                                    offset = (minKeep - 1) - bLastSeq;
+                                }
+                                method = 'pdt';
+                                newlyLocked = true;
                             }
-                            method = 'pdt';
-                            newlyLocked = true;
                         }
                     }
                 }
@@ -2302,7 +2577,7 @@ twitch-videoad.js text/javascript
         }
         if (drop === 0) {
             return {
-                text: backupText.replace(/#EXT-X-MEDIA-SEQUENCE:\d+/, '#EXT-X-MEDIA-SEQUENCE:' + outSeq),
+                text: backupText.slice(0, seqNumStart) + outSeq + backupText.slice(seqNumEnd),
                 offset: offset, dropped: 0, fromSeq: bSeq, toSeq: outSeq, method: method
             };
         }
@@ -2324,32 +2599,36 @@ twitch-videoad.js text/javascript
         let lastTrimmedMap = '';
         const out = [];
         for (let i = 0; i < lines.length; i++) {
-            const l = lines[i];
+            const line = lines[i];
             if (i < firstSegLine) {
-                if (l.startsWith('#EXT-X-MEDIA-SEQUENCE:')) { out.push('#EXT-X-MEDIA-SEQUENCE:' + outSeq); continue; }
-                if (l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
+                if (line.startsWith('#EXT-X-MEDIA-SEQUENCE:')) { out.push('#EXT-X-MEDIA-SEQUENCE:' + outSeq); continue; }
+                if (line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
                     if (keptLiveSeq !== null) { out.push('#EXT-X-TWITCH-LIVE-SEQUENCE:' + keptLiveSeq); }
                     continue;
                 }
-                if (l.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:')) {
-                    const elapsed = parseFloat(l.slice(27));
-                    out.push(Number.isFinite(elapsed) ? '#EXT-X-TWITCH-ELAPSED-SECS:' + Number((elapsed + droppedSecs).toFixed(3)) : l);
+                if (line.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:')) {
+                    const elapsed = parseFloat(line.slice(27));
+                    out.push(Number.isFinite(elapsed) ? '#EXT-X-TWITCH-ELAPSED-SECS:' + Number((elapsed + droppedSecs).toFixed(3)) : line);
                     continue;
                 }
-                if (l.startsWith('#EXT-X-START:')) { continue; }
-                if (stripStaleAdHeader) {
-                    if (l.startsWith('#EXT-X-DATERANGE') && /CLASS="twitch-(stitched-ad|ad-quartile|maf-ad)"/.test(l)) { continue; }
-                    if (l.startsWith('#EXT-X-DATERANGE') && l.includes('CLASS="twitch-stream-source"') && !l.includes('STREAM-SOURCE="live"')) { continue; }
+                if (line.startsWith('#EXT-X-START:')) { continue; }
+                if (stripStaleAdHeader && line.startsWith('#EXT-X-DATERANGE')) {
+                    const classPos = line.indexOf('CLASS="twitch-');
+                    if (classPos !== -1) {
+                        const suffix = classPos + 14;
+                        if (line.startsWith('stitched-ad"', suffix) || line.startsWith('ad-quartile"', suffix) || line.startsWith('maf-ad"', suffix)) { continue; }
+                        if (line.startsWith('stream-source"', suffix) && !line.includes('STREAM-SOURCE="live"')) { continue; }
+                    }
                 }
-                out.push(l);
+                out.push(line);
             } else if (i < keepFrom) {
-                if (l.startsWith('#EXT-X-MAP:')) { lastTrimmedMap = l; }
-                else if (l.startsWith('#EXT-X-DATERANGE') && l.includes('STREAM-SOURCE="live"')) { out.push(l); }
+                if (line.startsWith('#EXT-X-MAP:')) { lastTrimmedMap = line; }
+                else if (line.startsWith('#EXT-X-DATERANGE') && line.includes('STREAM-SOURCE="live"')) { out.push(line); }
             } else {
                 if (i === keepFrom && lastTrimmedMap) { out.push(lastTrimmedMap); lastTrimmedMap = ''; }
-                if (stripStaleAdHeader && i >= keepFrom && i < keptExtinfLine && l.startsWith('#EXT-X-DISCONTINUITY')) { continue; }
-                if (i === keepFrom && l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:') && headerHasLiveSeq) { continue; }
-                out.push(l);
+                if (stripStaleAdHeader && i >= keepFrom && i < keptExtinfLine && line.startsWith('#EXT-X-DISCONTINUITY')) { continue; }
+                if (i === keepFrom && line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:') && headerHasLiveSeq) { continue; }
+                out.push(line);
             }
         }
         return { text: out.join('\n'), offset: offset, dropped: drop, fromSeq: bSeq, toSeq: outSeq, method: method };
@@ -2360,9 +2639,47 @@ twitch-videoad.js text/javascript
     // long as they are in the window. No DISCONTINUITY-SEQUENCE, as Twitch sends none. Serialized into the worker blob.
     function markSourceSwitch(streamInfo, textStr) {
         if (!streamInfo || !streamInfo.ServedSource || typeof textStr !== 'string') { return textStr; }
-        const seqMatch = textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
-        if (!seqMatch) { return textStr; }
-        const firstSeq = parseInt(seqMatch[1], 10);
+        const seqIndex = textStr.indexOf('#EXT-X-MEDIA-SEQUENCE:');
+        if (seqIndex === -1) { return textStr; }
+        const seqFirstChar = textStr[seqIndex + 22] || '';
+        if (seqFirstChar < '0' || seqFirstChar > '9') { return textStr; }
+        const firstSeq = parseInt(textStr.slice(seqIndex + 22, seqIndex + 42), 10);
+        if (!Number.isFinite(firstSeq)) { return textStr; }
+        const isSwitching = !!(streamInfo.LastServedSource && streamInfo.LastServedSource !== streamInfo.ServedSource && streamInfo.LastServedFullSeq >= 0);
+        // Steady-state fast path: no active source switch and no pending discontinuity tags in this window.
+        // Avoids split('\n') and per-segment object allocations on every clean poll.
+        if (!isSwitching && (streamInfo.SwitchTagTo < 0 || firstSeq > streamInfo.SwitchTagTo)) {
+            const firstPrefetch = textStr.indexOf('#EXT-X-TWITCH-PREFETCH:');
+            const lastExtinf = textStr.lastIndexOf('#EXTINF');
+            if (firstPrefetch === -1 || firstPrefetch > lastExtinf) {
+                let extinfCount = 0;
+                let searchFrom = 0;
+                let pos;
+                while ((pos = textStr.indexOf('#EXTINF', searchFrom)) !== -1) {
+                    if (pos === 0 || textStr[pos - 1] === '\n') { extinfCount++; }
+                    searchFrom = pos + 7;
+                }
+                let prefetchCount = 0;
+                if (firstPrefetch !== -1) {
+                    searchFrom = firstPrefetch;
+                    while ((pos = textStr.indexOf('#EXT-X-TWITCH-PREFETCH:', searchFrom)) !== -1) {
+                        if (pos === 0 || textStr[pos - 1] === '\n') { prefetchCount++; }
+                        searchFrom = pos + 23;
+                    }
+                }
+                streamInfo.LastServedSource = streamInfo.ServedSource;
+                if (extinfCount > 0) {
+                    streamInfo.LastServedFullSeq = firstSeq + extinfCount - 1;
+                    streamInfo.LastServedSeq = firstSeq + extinfCount + prefetchCount - 1;
+                    streamInfo.LastServedMediaSeq = Number.isFinite(streamInfo.LastServedMediaSeq) ? Math.max(streamInfo.LastServedMediaSeq, firstSeq) : firstSeq;
+                }
+                if (streamInfo.SwitchTagTo >= 0 && firstSeq > streamInfo.SwitchTagTo) {
+                    streamInfo.SwitchTagFrom = -1;
+                    streamInfo.SwitchTagTo = -1;
+                }
+                return textStr;
+            }
+        }
         const lines = textStr.split('\n');
         const numbered = [];
         let seq = firstSeq;
@@ -2370,20 +2687,22 @@ twitch-videoad.js text/javascript
         let blockStart = -1;
         let blockTagged = false;
         for (let i = 0; i < lines.length; i++) {
-            const l = lines[i];
-            if (l.startsWith('#EXT-X-PROGRAM-DATE-TIME') || l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE') || l === '#EXT-X-DISCONTINUITY') {
+            const line = lines[i];
+            if (!line.startsWith('#')) { continue; }
+            if (line.startsWith('#EXT-X-PROGRAM-DATE-TIME') || line.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE') || line === '#EXT-X-DISCONTINUITY') {
                 if (blockStart === -1) { blockStart = i; }
-                if (l === '#EXT-X-DISCONTINUITY') { blockTagged = true; }
+                if (line === '#EXT-X-DISCONTINUITY') { blockTagged = true; }
                 continue;
             }
-            if (l.startsWith('#EXTINF') || l.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+            if (line.startsWith('#EXTINF') || line.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
                 numbered.push({ at: blockStart === -1 ? i : blockStart, seq: seq, tagged: blockTagged });
-                if (l.startsWith('#EXTINF')) { lastFull = seq; }
+                if (line.startsWith('#EXTINF')) { lastFull = seq; }
                 seq++;
             }
-            if (l.startsWith('#')) { blockStart = -1; blockTagged = false; }
+            blockStart = -1;
+            blockTagged = false;
         }
-        if (streamInfo.LastServedSource && streamInfo.LastServedSource !== streamInfo.ServedSource && streamInfo.LastServedFullSeq >= 0) {
+        if (isSwitching) {
             streamInfo.SwitchTagFrom = streamInfo.LastServedFullSeq + 1;
             streamInfo.SwitchTagTo = streamInfo.LastServedSeq + 1;
             console.log('[AD DEBUG] Source switch ' + streamInfo.LastServedSource + ' → ' + streamInfo.ServedSource + ': marking segment ' + (streamInfo.SwitchTagFrom === streamInfo.SwitchTagTo ? streamInfo.SwitchTagFrom : streamInfo.SwitchTagFrom + '-' + streamInfo.SwitchTagTo) + ' with #EXT-X-DISCONTINUITY (this playlist starts at ' + firstSeq + ')');
@@ -2402,9 +2721,9 @@ twitch-videoad.js text/javascript
         }
         let inserted = 0;
         for (let k = numbered.length - 1; k >= 0; k--) {
-            const n = numbered[k];
-            if (n.seq < streamInfo.SwitchTagFrom || n.seq > streamInfo.SwitchTagTo || n.tagged) { continue; }
-            lines.splice(n.at, 0, '#EXT-X-DISCONTINUITY');
+            const entry = numbered[k];
+            if (entry.seq < streamInfo.SwitchTagFrom || entry.seq > streamInfo.SwitchTagTo || entry.tagged) { continue; }
+            lines.splice(entry.at, 0, '#EXT-X-DISCONTINUITY');
             inserted++;
         }
         return inserted > 0 ? lines.join('\n') : textStr;
@@ -2505,16 +2824,17 @@ twitch-videoad.js text/javascript
         return '';
     }
     function getStreamUrlForResolution(encodingsM3u8, resolutionInfo, streamInfo, blankedForSwap) {
-        const encodingsLines = encodingsM3u8.split(/\r?\n/);
-        const [targetWidth, targetHeight] = resolutionInfo.Resolution.split('x').map(Number);
+        const encodingsLines = encodingsM3u8.split('\n');
+        const targetRes = resolutionInfo.Resolution;
+        const targetX = targetRes.indexOf('x');
+        const targetArea = targetX !== -1 ? Number(targetRes.slice(0, targetX)) * Number(targetRes.slice(targetX + 1)) : NaN;
         const targetFamily = videoCodecFamily(resolutionInfo.Codecs);
         let matchedResolutionUrl = null;
         let matchedFrameRate = false;
         // VIDEO group name of the rendition currently playing, e.g. 'chunked' (Source) or
         // '720p60'. A stronger identity than RESOLUTION: 'chunked' is the Source rendition
         // whatever resolution it carries, and a backup master from another platform can label
-        // the same rendition differently — which matters now that a candidate can request a
-        // different platform (site-PS4, v691). Mirrors chardido/twizen-adblock's matchVariant,
+        // the same rendition differently. Mirrors chardido/twizen-adblock's matchVariant,
         // which tries the VIDEO name before falling back to closest area + fps.
         const targetGroup = resolutionInfo.Video || '';
         let namedGroupUrl = null;
@@ -2524,76 +2844,71 @@ twitch-videoad.js text/javascript
         let unknownClosestDifference = Infinity;
         let fallbackClosestUrl = null;
         let fallbackClosestDifference = Infinity;
-        for (let i = 0; i < encodingsLines.length - 1; i++) {
+        const lineCount = encodingsLines.length;
+        for (let i = 0; i < lineCount - 1; i++) {
+            const line = encodingsLines[i];
+            if (!line.startsWith('#EXT-X-STREAM-INF')) { continue; }
             // Accept v2 API variant URLs (raw CDN URLs without '.m3u8').
-            const nextLine = encodingsLines[i + 1]?.trim();
-            if (encodingsLines[i].startsWith('#EXT-X-STREAM-INF') && nextLine && !nextLine.startsWith('#') && (nextLine.includes('.m3u8') || nextLine.includes('://'))) {
-                const attributes = parseAttributes(encodingsLines[i]);
+            let rawNext = encodingsLines[i + 1];
+            if (rawNext && rawNext.endsWith('\r')) { rawNext = rawNext.slice(0, -1); }
+            const nextLine = rawNext ? rawNext.trim() : '';
+            if (nextLine && !nextLine.startsWith('#') && (nextLine.includes('.m3u8') || nextLine.includes('://'))) {
+                const attributes = parseAttributes(line.endsWith('\r') ? line.slice(0, -1) : line);
                 const resolution = attributes['RESOLUTION'];
                 const frameRate = attributes['FRAME-RATE'];
                 const family = videoCodecFamily(attributes['CODECS']);
-                // Three tiers, strongest first. A known same-family variant is a
-                // certainty and always wins. An 'unknown' family on either side (missing
-                // CODECS attribute) is a maybe — preferred over a known mismatch, but
-                // never over a real same-family match, however much closer its resolution.
-                // A known different family is the error-4000 risk and goes last.
-                // When the current stream's own family is unknown there is nothing to rank
-                // against, so every variant stays in the primary tier: codec-blind selection,
-                // frame-rate preference included. Note that since v694 the VIDEO-group match
-                // below also applies in that tier, so with no exact resolution match the group
-                // name decides rather than closest-area — which is no worse a basis than area
-                // when the codec gives us nothing to go on, but it is not the pre-v694 pick.
+                // Three tiers, strongest first. A known same-family variant is a certainty and
+                // always wins. An 'unknown' family on either side (missing CODECS attribute) is
+                // a maybe — preferred over a known mismatch, but never over a real same-family
+                // match, however much closer its resolution. A known different family is the
+                // error-4000 risk and goes last. When the current stream's own family is unknown,
+                // every variant stays in the primary tier (codec-blind selection).
                 const knownSameFamily = targetFamily === 'unknown' || (family === targetFamily && family !== 'unknown');
                 const unknownFamily = family === 'unknown';
                 if (resolution) {
-                    const [width, height] = resolution.split('x').map(Number);
-                    const difference = Math.abs((width * height) - (targetWidth * targetHeight));
+                    const resX = resolution.indexOf('x');
+                    const variantArea = resX !== -1 ? Number(resolution.slice(0, resX)) * Number(resolution.slice(resX + 1)) : NaN;
+                    const difference = Math.abs(variantArea - targetArea);
                     if (knownSameFamily) {
                         // Deliberately inside the same-family tier: a name match in a different
-                        // codec family would be exactly the error-4000 splice the tiering exists
-                        // to prevent, so the name can never buy a cross-family variant.
+                        // codec family would be the error-4000 splice the tiering prevents.
                         if (targetGroup && attributes['VIDEO'] === targetGroup && !namedGroupUrl) {
-                            namedGroupUrl = encodingsLines[i + 1];
+                            namedGroupUrl = rawNext;
                         }
-                        if (resolution == resolutionInfo.Resolution && (!matchedResolutionUrl || (!matchedFrameRate && frameRate == resolutionInfo.FrameRate))) {
-                            matchedResolutionUrl = encodingsLines[i + 1];
+                        if (resolution == targetRes && (!matchedResolutionUrl || (!matchedFrameRate && frameRate == resolutionInfo.FrameRate))) {
+                            matchedResolutionUrl = rawNext;
                             matchedFrameRate = frameRate == resolutionInfo.FrameRate;
                             if (matchedFrameRate) {
                                 return matchedResolutionUrl;
                             }
                         }
                         if (difference < closestResolutionDifference) {
-                            closestResolutionUrl = encodingsLines[i + 1];
+                            closestResolutionUrl = rawNext;
                             closestResolutionDifference = difference;
                         }
                     } else if (unknownFamily) {
                         // Unknown and cross-family candidates only track closest resolution —
                         // an exact resolution match has difference 0 and wins here anyway.
                         if (difference < unknownClosestDifference) {
-                            unknownClosestUrl = encodingsLines[i + 1];
+                            unknownClosestUrl = rawNext;
                             unknownClosestDifference = difference;
                         }
                     } else if (difference < fallbackClosestDifference) {
-                        fallbackClosestUrl = encodingsLines[i + 1];
+                        fallbackClosestUrl = rawNext;
                         fallbackClosestDifference = difference;
                     }
                 }
+                i++;
             }
         }
-        // Order matters: an exact resolution match still wins, so the common case is
-        // byte-identical to before. The name only decides when no same-family variant carries
-        // the current resolution — the case that previously fell through to closest-by-area and
-        // could pick a lower rendition from a differently-labelled ladder.
+        // Order matters: an exact resolution match still wins; the VIDEO group name only decides
+        // when no same-family variant carries the current resolution.
         const sameFamilyPick = matchedResolutionUrl || namedGroupUrl || closestResolutionUrl;
         if (sameFamilyPick) {
             return sameFamilyPick;
         }
-        // Not a known mismatch, but nothing confirms the codec either — worth a line of
-        // its own rather than folding it into the mismatch counter, so a field dump can
-        // tell "spliced a different family" apart from "spliced something unlabelled".
-        // On the poll that swaps an HEVC/AV1 player to its AVC copy the playlist is blanked whole, so no
-        // backup segment reaches the decoder and neither warning below can come true; say so instead,
-        // once per break, and keep those warnings for a poll that really splices (2026-12-06, emongg).
+        // On the poll that swaps an HEVC/AV1 player to its AVC copy the playlist is blanked whole,
+        // so no backup segment reaches the decoder and neither mismatch warning below can come true.
         if ((unknownClosestUrl || fallbackClosestUrl) && blankedForSwap) {
             if (streamInfo && !streamInfo.LoggedCodecSwapBlankThisBreak) {
                 streamInfo.LoggedCodecSwapBlankThisBreak = true;
@@ -2609,9 +2924,8 @@ twitch-videoad.js text/javascript
             return unknownClosestUrl;
         }
         if (fallbackClosestUrl && streamInfo && !streamInfo.LoggedCodecMismatchThisBreak) {
-            // Once per break: this fires for every backup player type on every ad-laden poll
-            // (an HEVC/AV1 current stream against AVC-only backup masters is the common case),
-            // so per-occurrence logging would bury the rest of the [AD DEBUG] trace.
+            // Once per break: an HEVC/AV1 stream against AVC-only backup masters hits this on every
+            // backup type per ad poll, so per-occurrence logging would bury the [AD DEBUG] trace.
             streamInfo.LoggedCodecMismatchThisBreak = true;
             console.log('[AD DEBUG] Backup selection codec mismatch: no ' + targetFamily + ' variant in backup master for ' + resolutionInfo.Resolution + ' (' + (resolutionInfo.Codecs || 'no CODECS') + ') — falling back cross-family (error-4000 risk on splice)');
         }
@@ -4111,21 +4425,56 @@ twitch-videoad.js text/javascript
     }
     function parseAttributes(str) {
         if (!str) return {};
-        // Normalize: always pass only attribute section
-        if (str.charCodeAt(0) === 35) { // '#'
-            const idx = str.indexOf(':');
-            if (idx !== -1) str = str.slice(idx + 1);
+        const out = {};
+        const len = str.length;
+        let cursor = 0;
+        // Normalize: skip leading '#TAG:' prefix when passed a full HLS tag line
+        if (str.startsWith('#')) {
+            const colonIndex = str.indexOf(':');
+            if (colonIndex !== -1) { cursor = colonIndex + 1; }
         }
-        return Object.fromEntries(
-            str.split(/(?:^|,)((?:[^=]*)=(?:"[^"]*"|[^,]*))/)
-            .filter(Boolean)
-            .map(x => {
-                const idx = x.indexOf('=');
-                const key = x.substring(0, idx);
-                const value = x.substring(idx + 1);
-                const num = Number(value);
-                return [key, Number.isNaN(num) ? value.startsWith('"') ? JSON.parse(value) : value : num];
-            }));
+        while (cursor < len) {
+            if (str[cursor] === ',') { cursor++; continue; }
+            const equalsIndex = str.indexOf('=', cursor);
+            if (equalsIndex === -1) { break; }
+            const key = str.slice(cursor, equalsIndex);
+            const valStart = equalsIndex + 1;
+            let value;
+            if (valStart < len && str[valStart] === '"') {
+                const closeQuote = str.indexOf('"', valStart + 1);
+                if (closeQuote !== -1) {
+                    const escapeIndex = str.indexOf('\\', valStart + 1);
+                    value = (escapeIndex === -1 || escapeIndex > closeQuote)
+                        ? str.slice(valStart + 1, closeQuote)
+                        : JSON.parse(str.slice(valStart, closeQuote + 1));
+                    cursor = closeQuote + 1;
+                    if (cursor < len && str[cursor] === ',') { cursor++; }
+                } else {
+                    const commaIndex = str.indexOf(',', valStart);
+                    const valEnd = commaIndex === -1 ? len : commaIndex;
+                    value = str.slice(valStart, valEnd);
+                    cursor = valEnd + 1;
+                }
+            } else {
+                const commaIndex = str.indexOf(',', valStart);
+                const valEnd = commaIndex === -1 ? len : commaIndex;
+                if (valEnd === valStart) {
+                    value = 0;
+                } else {
+                    const rawValue = str.slice(valStart, valEnd);
+                    const firstChar = rawValue[0];
+                    if ((firstChar >= '0' && firstChar <= '9') || firstChar === '-' || firstChar === '+' || firstChar === '.' || firstChar === 'I' || firstChar <= ' ') {
+                        const num = Number(rawValue);
+                        value = Number.isNaN(num) ? rawValue : num;
+                    } else {
+                        value = rawValue;
+                    }
+                }
+                cursor = valEnd + 1;
+            }
+            out[key] = value;
+        }
+        return out;
     }
     // Request a playback access token from Twitch GQL using the given player type
     // Split a backup candidate into the (playerType, platform) pair Twitch expects. A candidate
@@ -5557,13 +5906,17 @@ twitch-videoad.js text/javascript
     // Re-checked in hideTwitchAdOverlays() in case Twitch's SPA replaces <head>.
     function ensureSdaNoShrinkStyle() {
         try {
-            if (typeof document === 'undefined' || document.getElementById('tas-sda-layout-fix')) { return; }
+            if (ensureSdaNoShrinkStyle._el && ensureSdaNoShrinkStyle._el.isConnected) { return; }
+            if (typeof document === 'undefined') { return; }
+            const existing = document.getElementById('tas-sda-layout-fix');
+            if (existing) { ensureSdaNoShrinkStyle._el = existing; return; }
             const parent = document.head || document.documentElement;
             if (!parent) { return; }
             const style = document.createElement('style');
             style.id = 'tas-sda-layout-fix';
             style.textContent = '[data-test-selector="sda-wrapper"], [data-test-selector="shoppable-sda-wrapper"], .video-player .stream-display-ad__wrapper, [class*="pushdown-sda__"] { display: none !important; } [class*="video-player--stream-display-ad"] { width: 100% !important; height: 100% !important; inset: 0 !important; inset-inline-start: 0 !important; inset-inline-end: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; transform: none !important; transition: none !important; }';
             parent.appendChild(style);
+            ensureSdaNoShrinkStyle._el = style;
         } catch {}
     }
     // Strip SDA shrink classes and inline resize styles directly from DOM nodes. Page-origin
@@ -5576,24 +5929,28 @@ twitch-videoad.js text/javascript
         if (!scope || typeof scope.querySelectorAll !== 'function') { return; }
         neutralizeSdaLayout.running = true;
         try {
+            const resetProps = neutralizeSdaLayout._props || (neutralizeSdaLayout._props = ['width', 'height', 'inset-inline-start', 'inset-inline-end', 'top', 'left', 'right', 'bottom', 'transform', 'transition']);
             let hadSdaClass = false;
             const stripClasses = (el) => {
                 if (!el || !el.classList || typeof el.classList.remove !== 'function') { return; }
-                const toRemove = [];
+                let toRemove = null;
                 for (let j = 0; j < el.classList.length; j++) {
                     const cls = el.classList[j];
                     if (typeof cls === 'string' && cls.indexOf('video-player--stream-display-ad') === 0) {
+                        if (!toRemove) { toRemove = []; }
                         toRemove.push(cls);
                     }
                 }
-                for (let j = 0; j < toRemove.length; j++) {
-                    el.classList.remove(toRemove[j]);
-                    hadSdaClass = true;
+                if (toRemove) {
+                    for (const cls of toRemove) {
+                        el.classList.remove(cls);
+                        hadSdaClass = true;
+                    }
                 }
             };
             stripClasses(scope);
             const sdaNodes = scope.querySelectorAll('[class*="video-player--stream-display-ad"]');
-            for (let i = 0; i < sdaNodes.length; i++) { stripClasses(sdaNodes[i]); }
+            for (const node of sdaNodes) { stripClasses(node); }
             const resetVideoRef = (el) => {
                 const st = el && el.style;
                 if (!st || typeof st.getPropertyValue !== 'function' || typeof st.removeProperty !== 'function') { return; }
@@ -5601,18 +5958,17 @@ twitch-videoad.js text/javascript
                 const heightVal = st.getPropertyValue('height') || '';
                 const insetStart = st.getPropertyValue('inset-inline-start') || '';
                 const insetEnd = st.getPropertyValue('inset-inline-end') || '';
-                const hasInlineShrink = !!(insetStart || insetEnd || /calc\(/.test(widthVal) || /calc\(/.test(heightVal));
+                const hasInlineShrink = !!(insetStart || insetEnd || widthVal.includes('calc(') || heightVal.includes('calc('));
                 if (!hadSdaClass && !hasInlineShrink) { return; }
-                const props = ['width', 'height', 'inset-inline-start', 'inset-inline-end', 'top', 'left', 'right', 'bottom', 'transform', 'transition'];
-                for (let p = 0; p < props.length; p++) {
-                    if (st.getPropertyValue(props[p])) { st.removeProperty(props[p]); }
+                for (const prop of resetProps) {
+                    if (st.getPropertyValue(prop)) { st.removeProperty(prop); }
                 }
             };
             if (typeof scope.getAttribute === 'function' && scope.getAttribute('data-a-target') === 'video-ref') {
                 resetVideoRef(scope);
             }
             const videoRefs = scope.querySelectorAll('[data-a-target="video-ref"]');
-            for (let i = 0; i < videoRefs.length; i++) { resetVideoRef(videoRefs[i]); }
+            for (const videoRef of videoRefs) { resetVideoRef(videoRef); }
         } finally {
             neutralizeSdaLayout.running = false;
         }
@@ -5638,11 +5994,16 @@ twitch-videoad.js text/javascript
         } catch {}
     }
     // Hide Twitch's ad break / Turbo promo / stream display ad overlays when we're already blocking ads
-    function hideTwitchAdOverlays() {
+    function hideTwitchAdOverlays(forceLayoutSweep) {
         ensureSdaNoShrinkStyle();
         if (!cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) return;
-        neutralizeSdaLayout(cachedPlayerRootDiv);
-        ensureSdaLayoutObserver(cachedPlayerRootDiv);
+        if (typeof MutationObserver === 'undefined') {
+            neutralizeSdaLayout(cachedPlayerRootDiv);
+        } else if (ensureSdaLayoutObserver.target !== cachedPlayerRootDiv || !ensureSdaLayoutObserver.observer) {
+            ensureSdaLayoutObserver(cachedPlayerRootDiv);
+        } else if (forceLayoutSweep) {
+            neutralizeSdaLayout(cachedPlayerRootDiv);
+        }
         // Hide stream display ad (SDA) wrapper
         const sdaElements = document.querySelectorAll('[data-test-selector="sda-wrapper"], [data-test-selector="shoppable-sda-wrapper"]');
         for (let i = 0; i < sdaElements.length; i++) {
@@ -5735,7 +6096,7 @@ twitch-videoad.js text/javascript
                 try { vid.muted = true; if (!vid.paused) vid.pause(); } catch {}
                 if (!vid.dataset.tasAdHidden) {
                     // '1', not '': dataset returns the empty string as-is, which is falsy —
-                    // the once-only log, the restore branch and getPlayerVideoElement() would all misread it.
+                    // the dedup, the restore branch and getPlayerVideoElement() would all misread it.
                     vid.dataset.tasAdHidden = '1';
                     console.log('[AD DEBUG] Hidden separate Twitch video ad (' + (adHost || 'aria-label: ' + adLabel) + ') — issue #249');
                 }
@@ -5780,7 +6141,7 @@ twitch-videoad.js text/javascript
                 }
             }
             if (data.hasAds) {
-                hideTwitchAdOverlays();
+                hideTwitchAdOverlays(true);
             }
         }
     }
@@ -5802,7 +6163,7 @@ twitch-videoad.js text/javascript
         }
         function findReactRootNode() {
             let reactRootNode = null;
-            if (!cachedRootNode) {
+            if (!cachedRootNode || cachedRootNode.isConnected === false) {
                 cachedRootNode = document.querySelector('#root');
             }
             const rootNode = cachedRootNode;
@@ -5810,9 +6171,15 @@ twitch-videoad.js text/javascript
                 reactRootNode = rootNode._reactRootContainer._internalRoot.current;
             }
             if (reactRootNode == null && rootNode != null) {
-                const containerName = Object.keys(rootNode).find(x => x.startsWith('__reactContainer'));
-                if (containerName != null) {
-                    reactRootNode = rootNode[containerName];
+                const cachedKey = getPlayerAndState._containerKey;
+                if (cachedKey && rootNode[cachedKey]) {
+                    reactRootNode = rootNode[cachedKey];
+                } else {
+                    const containerName = Object.keys(rootNode).find(x => x.startsWith('__reactContainer') || x.startsWith('__reactFiber'));
+                    if (containerName != null) {
+                        getPlayerAndState._containerKey = containerName;
+                        reactRootNode = rootNode[containerName];
+                    }
                 }
             }
             return reactRootNode;
@@ -5821,44 +6188,67 @@ twitch-videoad.js text/javascript
         if (!reactRootNode) {
             return null;
         }
+        // O(1) cache fast path: reuse live player/state across 600ms ticks while video stays connected.
+        const now = Date.now();
+        const cached = getPlayerAndState._cache;
+        if (cached && cached.rootNode === cachedRootNode && cached.reactRootNode === reactRootNode && cached.player && cached.state && (now - cached.at) < 5000) {
+            try {
+                const vid = typeof cached.player.getHTMLVideoElement === 'function' ? cached.player.getHTMLVideoElement() : null;
+                if (vid && vid.isConnected === true && cached.player.core && cached.state.setSrc) {
+                    getPlayerAndState.firstPlayerNullAt = 0;
+                    getPlayerAndState.firstStateNullAt = 0;
+                    return { player: cached.player, state: cached.state };
+                }
+            } catch {}
+            getPlayerAndState._cache = null;
+        }
+        // Primary: named property lookup
         let player = findReactNode(reactRootNode, node => node.setPlayerActive && node.props && node.props.mediaPlayerInstance);
         watchPlayerErrors(player);
         player = player && player.props && player.props.mediaPlayerInstance ? player.props.mediaPlayerInstance : null;
         if (player?.playerInstance) {
             player = player.playerInstance;
         }
+        // Fallback: structural match if Twitch obfuscates property names
+        if (!player) {
+            player = findReactNode(reactRootNode, node => node.getHTMLVideoElement && node.getBufferDuration && node.core?.state);
+        }
+        // Primary: named property lookup
         const playerState = findReactNode(reactRootNode, node => node.setSrc && node.setInitialPlaybackSettings);
+        // Fallback: structural match — setSrc exists but setInitialPlaybackSettings was renamed
+        const playerStateFallback = !playerState ? findReactNode(reactRootNode, node => node.setSrc && node.setStreamManagerNode && !node.getHTMLVideoElement) : null;
+        // Fallback 2: TTV-AB's approach — videoPlayerInstance with playerMode
+        const playerStateFallback2 = !playerState && !playerStateFallback ? findReactNode(reactRootNode, node => node.state?.videoPlayerInstance?.playerMode !== undefined)?.state?.videoPlayerInstance : null;
+        const finalPlayerState = playerState || playerStateFallback || playerStateFallback2;
         // Grace period before logging "not found" warnings. The buffer monitor can tick
-        // before React has finished mounting the player, leading to a false-positive
-        // log that fires once on every page load. Only log if the null state persists
-        // for 10+ seconds — by then React is definitely mounted and a persistent null
-        // indicates real API drift (Twitch renamed setPlayerActive/setSrc/etc).
-        // Only where the page has a player: the directory, Following and settings pages have none, so not finding one
-        // there is not API drift. Without this, opening Twitch on one of them printed both warnings after 10s and used
-        // up their once-per-page flags, so a real rename on a later channel page went unreported (#266's log).
-        // .video-player is the container the banner and getPlayerVideoElement already locate the player by.
-        const playerExpected = (!player || !playerState) && !!document.querySelector('.video-player');
+        // before React has finished mounting the player; only log if null persists 10s+
+        // on a page that actually has a .video-player container (directory/Following/settings
+        // pages have no player and must not burn the once-per-page flags — #266).
+        const playerExpected = (!player || !finalPlayerState) && !!document.querySelector('.video-player');
         if (!player && playerExpected) {
-            if (!getPlayerAndState.firstPlayerNullAt) getPlayerAndState.firstPlayerNullAt = Date.now();
-            if (!getPlayerAndState.loggedNoPlayer && (Date.now() - getPlayerAndState.firstPlayerNullAt) > 10000) {
+            if (!getPlayerAndState.firstPlayerNullAt) getPlayerAndState.firstPlayerNullAt = now;
+            if (!getPlayerAndState.loggedNoPlayer && (now - getPlayerAndState.firstPlayerNullAt) > 10000) {
                 getPlayerAndState.loggedNoPlayer = true;
                 console.log('[AD DEBUG] Player not found for 10s+ — Twitch may have renamed setPlayerActive/mediaPlayerInstance');
             }
         } else {
             getPlayerAndState.firstPlayerNullAt = 0;// reset on successful find
         }
-        if (!playerState && playerExpected) {
-            if (!getPlayerAndState.firstStateNullAt) getPlayerAndState.firstStateNullAt = Date.now();
-            if (!getPlayerAndState.loggedNoState && (Date.now() - getPlayerAndState.firstStateNullAt) > 10000) {
+        if (!finalPlayerState && playerExpected) {
+            if (!getPlayerAndState.firstStateNullAt) getPlayerAndState.firstStateNullAt = now;
+            if (!getPlayerAndState.loggedNoState && (now - getPlayerAndState.firstStateNullAt) > 10000) {
                 getPlayerAndState.loggedNoState = true;
                 console.log('[AD DEBUG] Player state not found for 10s+ — Twitch may have renamed setSrc/setInitialPlaybackSettings');
             }
         } else {
             getPlayerAndState.firstStateNullAt = 0;// reset on successful find
         }
+        if (player && finalPlayerState) {
+            getPlayerAndState._cache = { rootNode: cachedRootNode, reactRootNode: reactRootNode, player: player, state: finalPlayerState, at: now };
+        }
         return  {
             player: player,
-            state: playerState
+            state: finalPlayerState
         };
     }
     // Apple touch-device detection. iPadOS 13+ reports navigator.platform 'MacIntel' with a desktop
@@ -6107,6 +6497,7 @@ twitch-videoad.js text/javascript
             }
             // Before setSrc: FFZ swaps the element inside it. See armFfzCompressorResume.
             // Guarded: nothing here may stop the reload itself.
+            getPlayerAndState._cache = null;
             try { armFfzCompressorResume(preReloadVideo); } catch {}
             playerState.setSrc({ isNewMediaPlayerInstance: hardReload, refreshAccessToken: refreshToken });
             postTwitchWorkerMessage('TriggeredPlayerReload');
@@ -6251,11 +6642,11 @@ twitch-videoad.js text/javascript
                 : url instanceof URL ? url.href
                 : (typeof Request !== 'undefined' && url instanceof Request) ? url.url
                 : '';
-            let gqlUrl;
-            if (requestUrl && gqlHostHint.test(requestUrl)) {
-                try { gqlUrl = new URL(requestUrl, location.href); } catch {}
-            }
             if (requestUrl) {
+                let gqlUrl;
+                if (gqlHostHint.test(requestUrl)) {
+                    try { gqlUrl = new URL(requestUrl, location.href); } catch {}
+                }
                 // Exact origin + path, not url.includes('gql'). That matched any URL carrying
                 // those three letters — /assets/gql-polyfill.js, ?ref=gql, another service's
                 // GraphQL endpoint — and on a match we capture Authorization / Client-Integrity
