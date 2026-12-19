@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 230;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 231;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -219,6 +219,16 @@ twitch-videoad.js text/javascript
             FailedBackupPlayerTypes: new Map(),
             BreakTokenFetches: 0,// fresh backup access tokens fetched this break, each a new viewer session (the end-of-break summary)
             BreakCommitNotes: new Set(),// commit-reason and clean-again lines already logged this break (noteBackupCommit)
+            ServedSource: '',// where this poll's playlist came from, 'main' or the backup type (markSourceSwitch)
+            LastServedSource: '',// where the last playlist handed to the player came from
+            LastServedFullSeq: -1,// that playlist's last full segment number
+            LastServedSeq: -1,// that playlist's last listed number, prefetch hints included
+            LastServedMediaSeq: -1,// that playlist's #EXT-X-MEDIA-SEQUENCE, monotonic floor for renumbering
+            SwitchTagFrom: -1,// first segment number marked #EXT-X-DISCONTINUITY after a source switch, -1 for none
+            SwitchTagTo: -1,// last such number
+            MainLiveSeqDiff: null,// main's (MEDIA-SEQUENCE - TWITCH-LIVE-SEQUENCE), refreshed on clean main polls
+            BreakLiveSeqDiff: null,// cold-preroll backup's (servedSeq - TWITCH-LIVE-SEQUENCE), cleared at break start/end
+            BackupSeqOffsets: new Map(),// Map<playerType, { session, offset, method }> locked per backup session this break
             LastServedBackupM3u8: null,// the backup playlist last served this break, for the release-switch line
             SignedOutRefusedTypes: new Set(),// backup types refused a signed-out token since the last signed-out success (noteSignedOutBackupFailure)
             SignedInBackupFallback: false,// signed-out backup tokens were refused on this stream, so its backup tokens go out signed in
@@ -482,6 +492,9 @@ twitch-videoad.js text/javascript
                     ${describeReleaseJump.toString()}
                     ${describeBackupSwitch.toString()}
                     ${noteSignedOutBackupFailure.toString()}
+                    ${getPlaylistLiveSeqDiff.toString()}
+                    ${renumberBackupPlaylist.toString()}
+                    ${markSourceSwitch.toString()}
                     ${fetchWithTimeout.toString()}
                     ${removeClientSideAdSlotMarkers.toString()}
                     ${processM3U8.toString()}
@@ -927,7 +940,7 @@ twitch-videoad.js text/javascript
                         const processAfter = async function(response) {
                             if (response.status === 200) {
                                 const rawText = await response.text();
-                                const processedText = removeClientSideAdSlotMarkers(await processM3U8(url, rawText, realFetch));
+                                const processedText = markSourceSwitch(StreamInfosByUrl[url], removeClientSideAdSlotMarkers(await processM3U8(url, rawText, realFetch)));
                                 if (CapturePlaylists) {
                                     // Report a failure once instead of swallowing it. A bare
                                     // `catch {}` here is exactly how v68.5.35's missing blob entry
@@ -2026,6 +2039,281 @@ twitch-videoad.js text/javascript
         console.log('[AD DEBUG] Signed-out backup tokens refused for ' + streamInfo.SignedOutRefusedTypes.size + ' backup types in a row on this channel (' + [...streamInfo.SignedOutRefusedTypes].join(', ') + '; last: ' + reason + ') — requesting its backups signed in from now on');
         return true;
     }
+    // Returns (MEDIA-SEQUENCE - TWITCH-LIVE-SEQUENCE) for the newest live segment carrying a live sequence in textStr,
+    // or null when none is present. Used to align backup playlists into main's sequence numbering. Worker-serialized.
+    function getPlaylistLiveSeqDiff(textStr) {
+        if (typeof textStr !== 'string' || textStr.indexOf('#EXT-X-TWITCH-LIVE-SEQUENCE:') === -1) { return null; }
+        const seqMatch = textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+        if (!seqMatch) { return null; }
+        let seq = parseInt(seqMatch[1], 10);
+        if (!Number.isFinite(seq)) { return null; }
+        let live = null;
+        let diff = null;
+        const lines = textStr.split('\n');
+        for (let i = 0; i < lines.length; i++) {
+            const l = lines[i];
+            if (l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
+                const parsed = parseInt(l.slice(28), 10);
+                live = Number.isFinite(parsed) ? parsed : null;
+            } else if (l.startsWith('#EXTINF:')) {
+                if (l.includes(',live') && live !== null) {
+                    diff = seq - live;
+                    live++;
+                } else {
+                    live = null;
+                }
+                seq++;
+            }
+        }
+        return diff;
+    }
+    // Align a backup media playlist's #EXT-X-MEDIA-SEQUENCE into main's sequence numbering so switching between main and
+    // backup never creates a buffer hole (small offset) or stalls the player (cold preroll main=0 vs live backup=1205+,
+    // or fresh backup=0 vs midroll main=35+). Prefers #EXT-X-TWITCH-LIVE-SEQUENCE (exact segment lock), falls back to
+    // #EXT-X-PROGRAM-DATE-TIME (locked per backup session in streamInfo.BackupSeqOffsets so consecutive polls never jitter).
+    // Trims leading segments when backupSeq + offset < minSeq (where minSeq = max(0, LastServedMediaSeq)) so MEDIA-SEQUENCE
+    // stays non-negative and monotonically non-decreasing, updating #EXT-X-TWITCH-ELAPSED-SECS and header live sequence.
+    // Returns { text, offset, dropped, fromSeq, toSeq, method } or null if alignment is not possible safely. Worker-serialized.
+    function renumberBackupPlaylist(mainText, backupText, streamInfo, backupPlayerType, sessionKey, dryRun) {
+        if (typeof mainText !== 'string' || typeof backupText !== 'string') { return null; }
+        const bSeqMatch = backupText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+        if (!bSeqMatch) { return null; }
+        const bSeq = parseInt(bSeqMatch[1], 10);
+        if (!Number.isFinite(bSeq)) { return null; }
+        const lines = backupText.split('\n');
+        const segs = [];
+        let blockStart = -1;
+        let curPdt = NaN;
+        let curLive = null;
+        let bLiveDiff = null;
+        let headerHasLiveSeq = false;
+        let seq = bSeq;
+        for (let i = 0; i < lines.length; i++) {
+            const l = lines[i];
+            if (l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
+                if (segs.length === 0 && blockStart === -1) { headerHasLiveSeq = true; }
+                const parsed = parseInt(l.slice(28), 10);
+                curLive = Number.isFinite(parsed) ? parsed : null;
+                if (segs.length > 0 && blockStart === -1) { blockStart = i; }
+            } else if (l.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                curPdt = Date.parse(l.slice(25).trim());
+                if (blockStart === -1) { blockStart = i; }
+            } else if (l.startsWith('#EXT-X-DISCONTINUITY') && !l.startsWith('#EXT-X-DISCONTINUITY-SEQUENCE')) {
+                if (blockStart === -1) { blockStart = i; }
+            } else if (l.startsWith('#EXTINF:')) {
+                const isLive = l.includes(',live');
+                const segLive = isLive && curLive !== null ? curLive : null;
+                if (segLive !== null) {
+                    bLiveDiff = seq - segLive;
+                    curLive++;
+                } else {
+                    curLive = null;
+                }
+                const dur = parseFloat(l.slice(8)) || 0;
+                segs.push({ start: blockStart === -1 ? i : blockStart, extinfLine: i, seq: seq, dur: dur, pdt: curPdt, live: isLive, liveSeq: segLive });
+                blockStart = -1;
+                curPdt = NaN;
+                seq++;
+            }
+        }
+        if (segs.length === 0) { return null; }
+        const minSeq = Math.max(0, streamInfo && Number.isFinite(streamInfo.LastServedMediaSeq) && streamInfo.LastServedMediaSeq >= 0 ? streamInfo.LastServedMediaSeq : 0);
+        const offsets = streamInfo && streamInfo.BackupSeqOffsets;
+        const locked = offsets && backupPlayerType ? offsets.get(backupPlayerType) : null;
+        let offset = null;
+        let method = '';
+        let newlyLocked = false;
+        if (locked && locked.session === (sessionKey || '')) {
+            offset = locked.offset;
+            method = locked.method;
+        } else {
+            // Priority 1: #EXT-X-TWITCH-LIVE-SEQUENCE lock (exact segment-to-segment alignment).
+            if (bLiveDiff !== null) {
+                const refLiveDiff = (streamInfo && Number.isFinite(streamInfo.MainLiveSeqDiff)) ? streamInfo.MainLiveSeqDiff
+                    : (streamInfo && Number.isFinite(streamInfo.BreakLiveSeqDiff) ? streamInfo.BreakLiveSeqDiff : getPlaylistLiveSeqDiff(mainText));
+                if (refLiveDiff !== null) {
+                    offset = refLiveDiff - bLiveDiff;
+                    method = 'live';
+                    newlyLocked = true;
+                }
+            }
+            // Priority 2: PROGRAM-DATE-TIME alignment (cold preroll where main has no live segments yet).
+            if (offset === null) {
+                const mSeqMatch = mainText.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+                if (mSeqMatch) {
+                    let mSeq = parseInt(mSeqMatch[1], 10);
+                    let mPdt = NaN;
+                    let mainRef = null;
+                    const mLines = mainText.split('\n');
+                    for (let i = 0; i < mLines.length; i++) {
+                        const ml = mLines[i];
+                        if (ml.startsWith('#EXT-X-PROGRAM-DATE-TIME:')) {
+                            mPdt = Date.parse(ml.slice(25).trim());
+                        } else if (ml.startsWith('#EXTINF:')) {
+                            if (Number.isFinite(mPdt)) { mainRef = { seq: mSeq, pdt: mPdt }; }
+                            mPdt = NaN;
+                            mSeq++;
+                        }
+                    }
+                    if (mainRef) {
+                        let near = null;
+                        for (let i = 0; i < segs.length; i++) {
+                            if (Number.isFinite(segs[i].pdt) && (!near || Math.abs(segs[i].pdt - mainRef.pdt) < Math.abs(near.pdt - mainRef.pdt))) {
+                                near = segs[i];
+                            }
+                        }
+                        if (near && (near.pdt - mainRef.pdt) <= 60000) {
+                            let durSum = 0, durCount = 0;
+                            for (let i = 0; i < segs.length; i++) {
+                                if (segs[i].dur > 0) { durSum += segs[i].dur; durCount++; }
+                            }
+                            const segDurMs = durCount > 0 ? Math.min(10000, Math.max(500, (durSum / durCount) * 1000)) : 2000;
+                            offset = mainRef.seq - near.seq + Math.round((near.pdt - mainRef.pdt) / segDurMs);
+                            // On a cold preroll (no prior served playlist above 0), keep at least min(3, segs.length)
+                            // segments at MEDIA-SEQUENCE:0 so the player can start decoding immediately.
+                            const bLastSeq = segs[segs.length - 1].seq;
+                            const minKeep = Math.min(3, segs.length);
+                            if (minSeq === 0 && (bLastSeq + offset) < (minKeep - 1)) {
+                                offset = (minKeep - 1) - bLastSeq;
+                            }
+                            method = 'pdt';
+                            newlyLocked = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (offset === null || !Number.isFinite(offset)) { return null; }
+        const targetSeq = bSeq + offset;
+        let drop = 0;
+        if (targetSeq < minSeq) {
+            drop = minSeq - targetSeq;
+            if (drop >= segs.length) { return null; }
+        }
+        const outSeq = targetSeq + drop;
+        if (!dryRun && newlyLocked && streamInfo) {
+            if (offsets && backupPlayerType) {
+                offsets.set(backupPlayerType, { session: sessionKey || '', offset: offset, method: method });
+            }
+            if (bLiveDiff !== null && !Number.isFinite(streamInfo.MainLiveSeqDiff) && !Number.isFinite(streamInfo.BreakLiveSeqDiff)) {
+                streamInfo.BreakLiveSeqDiff = offset + bLiveDiff;
+            }
+        }
+        if (offset === 0 && drop === 0) {
+            return { text: backupText, offset: 0, dropped: 0, fromSeq: bSeq, toSeq: bSeq, method: method };
+        }
+        if (dryRun) {
+            return { text: backupText, offset: offset, dropped: drop, fromSeq: bSeq, toSeq: outSeq, method: method };
+        }
+        if (drop === 0) {
+            return {
+                text: backupText.replace(/#EXT-X-MEDIA-SEQUENCE:\d+/, '#EXT-X-MEDIA-SEQUENCE:' + outSeq),
+                offset: offset, dropped: 0, fromSeq: bSeq, toSeq: outSeq, method: method
+            };
+        }
+        let droppedSecs = 0;
+        let droppedHadAd = false;
+        for (let k = 0; k < drop; k++) {
+            droppedSecs += segs[k].dur;
+            if (!segs[k].live) { droppedHadAd = true; }
+        }
+        let keptAllLive = true;
+        for (let k = drop; k < segs.length; k++) {
+            if (!segs[k].live) { keptAllLive = false; break; }
+        }
+        const stripStaleAdHeader = droppedHadAd && keptAllLive;
+        const firstSegLine = segs[0].start;
+        const keepFrom = segs[drop].start;
+        const keptExtinfLine = segs[drop].extinfLine;
+        const keptLiveSeq = segs[drop].liveSeq;
+        let lastTrimmedMap = '';
+        const out = [];
+        for (let i = 0; i < lines.length; i++) {
+            const l = lines[i];
+            if (i < firstSegLine) {
+                if (l.startsWith('#EXT-X-MEDIA-SEQUENCE:')) { out.push('#EXT-X-MEDIA-SEQUENCE:' + outSeq); continue; }
+                if (l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:')) {
+                    if (keptLiveSeq !== null) { out.push('#EXT-X-TWITCH-LIVE-SEQUENCE:' + keptLiveSeq); }
+                    continue;
+                }
+                if (l.startsWith('#EXT-X-TWITCH-ELAPSED-SECS:')) {
+                    const elapsed = parseFloat(l.slice(27));
+                    out.push(Number.isFinite(elapsed) ? '#EXT-X-TWITCH-ELAPSED-SECS:' + Number((elapsed + droppedSecs).toFixed(3)) : l);
+                    continue;
+                }
+                if (l.startsWith('#EXT-X-START:')) { continue; }
+                if (stripStaleAdHeader) {
+                    if (l.startsWith('#EXT-X-DATERANGE') && /CLASS="twitch-(stitched-ad|ad-quartile|maf-ad)"/.test(l)) { continue; }
+                    if (l.startsWith('#EXT-X-DATERANGE') && l.includes('CLASS="twitch-stream-source"') && !l.includes('STREAM-SOURCE="live"')) { continue; }
+                }
+                out.push(l);
+            } else if (i < keepFrom) {
+                if (l.startsWith('#EXT-X-MAP:')) { lastTrimmedMap = l; }
+                else if (l.startsWith('#EXT-X-DATERANGE') && l.includes('STREAM-SOURCE="live"')) { out.push(l); }
+            } else {
+                if (i === keepFrom && lastTrimmedMap) { out.push(lastTrimmedMap); lastTrimmedMap = ''; }
+                if (stripStaleAdHeader && i >= keepFrom && i < keptExtinfLine && l.startsWith('#EXT-X-DISCONTINUITY')) { continue; }
+                if (i === keepFrom && l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE:') && headerHasLiveSeq) { continue; }
+                out.push(l);
+            }
+        }
+        return { text: out.join('\n'), offset: offset, dropped: drop, fromSeq: bSeq, toSeq: outSeq, method: method };
+    }
+    // Mark a switch between main and a backup with #EXT-X-DISCONTINUITY, as Twitch marks its own stitched ads
+    // (GiginoTV/Twitch-Adblock 1.2.4). The player fetches by number, so this marks the old playlist's last full
+    // segment + 1 through its last prefetch hint + 1 (a prefetch may already be loading from the old source), for as
+    // long as they are in the window. No DISCONTINUITY-SEQUENCE, as Twitch sends none. Serialized into the worker blob.
+    function markSourceSwitch(streamInfo, textStr) {
+        if (!streamInfo || !streamInfo.ServedSource || typeof textStr !== 'string') { return textStr; }
+        const seqMatch = textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/);
+        if (!seqMatch) { return textStr; }
+        const firstSeq = parseInt(seqMatch[1], 10);
+        const lines = textStr.split('\n');
+        const numbered = [];
+        let seq = firstSeq;
+        let lastFull = -1;
+        let blockStart = -1;
+        let blockTagged = false;
+        for (let i = 0; i < lines.length; i++) {
+            const l = lines[i];
+            if (l.startsWith('#EXT-X-PROGRAM-DATE-TIME') || l.startsWith('#EXT-X-TWITCH-LIVE-SEQUENCE') || l === '#EXT-X-DISCONTINUITY') {
+                if (blockStart === -1) { blockStart = i; }
+                if (l === '#EXT-X-DISCONTINUITY') { blockTagged = true; }
+                continue;
+            }
+            if (l.startsWith('#EXTINF') || l.startsWith('#EXT-X-TWITCH-PREFETCH:')) {
+                numbered.push({ at: blockStart === -1 ? i : blockStart, seq: seq, tagged: blockTagged });
+                if (l.startsWith('#EXTINF')) { lastFull = seq; }
+                seq++;
+            }
+            if (l.startsWith('#')) { blockStart = -1; blockTagged = false; }
+        }
+        if (streamInfo.LastServedSource && streamInfo.LastServedSource !== streamInfo.ServedSource && streamInfo.LastServedFullSeq >= 0) {
+            streamInfo.SwitchTagFrom = streamInfo.LastServedFullSeq + 1;
+            streamInfo.SwitchTagTo = streamInfo.LastServedSeq + 1;
+            console.log('[AD DEBUG] Source switch ' + streamInfo.LastServedSource + ' → ' + streamInfo.ServedSource + ': marking segment ' + (streamInfo.SwitchTagFrom === streamInfo.SwitchTagTo ? streamInfo.SwitchTagFrom : streamInfo.SwitchTagFrom + '-' + streamInfo.SwitchTagTo) + ' with #EXT-X-DISCONTINUITY (this playlist starts at ' + firstSeq + ')');
+        }
+        streamInfo.LastServedSource = streamInfo.ServedSource;
+        if (lastFull >= 0) {
+            streamInfo.LastServedFullSeq = lastFull;
+            streamInfo.LastServedSeq = seq - 1;
+            streamInfo.LastServedMediaSeq = Number.isFinite(streamInfo.LastServedMediaSeq) ? Math.max(streamInfo.LastServedMediaSeq, firstSeq) : firstSeq;
+        }
+        if (streamInfo.SwitchTagTo < 0) { return textStr; }
+        if (firstSeq > streamInfo.SwitchTagTo) {
+            streamInfo.SwitchTagFrom = -1;
+            streamInfo.SwitchTagTo = -1;
+            return textStr;
+        }
+        let inserted = 0;
+        for (let k = numbered.length - 1; k >= 0; k--) {
+            const n = numbered[k];
+            if (n.seq < streamInfo.SwitchTagFrom || n.seq > streamInfo.SwitchTagTo || n.tagged) { continue; }
+            lines.splice(n.at, 0, '#EXT-X-DISCONTINUITY');
+            inserted++;
+        }
+        return inserted > 0 ? lines.join('\n') : textStr;
+    }
     function describeBackupSwitch(mainText, backupText) {
         // How a backup's segment numbering lines up with main's, by Twitch's clock (PROGRAM-DATE-TIME): the player goes on
         // by number, so an offset means it skips or repeats that many segments. Measured on main's newest listed segment,
@@ -2241,9 +2529,15 @@ twitch-videoad.js text/javascript
             return textStr;
         }
         streamInfo.LastSeenAt = Date.now();
+        streamInfo.ServedSource = 'main';// a backup commit below says otherwise (markSourceSwitch)
         if (HasTriggeredPlayerReload) {
             HasTriggeredPlayerReload = false;
             streamInfo.LastPlayerReload = Date.now();
+            streamInfo.LastServedSource = '';// a new player: nothing to mark a switch against (markSourceSwitch)
+            streamInfo.SwitchTagFrom = -1;
+            streamInfo.SwitchTagTo = -1;
+            streamInfo.LastServedMediaSeq = -1;
+            streamInfo.MainLiveSeqDiff = null;
         }
         // Detection diagnostic: if Twitch shuts a stream down (anti-ad-block detection
         // response observed in field reports), the m3u8 transitions to a stream-end shape
@@ -2323,6 +2617,12 @@ twitch-videoad.js text/javascript
             streamInfo.LastCleanNativeM3U8 = textStr;
             streamInfo.LastCleanNativePlaylistAt = Date.now();
         }
+        // Refresh main's (MEDIA-SEQUENCE - TWITCH-LIVE-SEQUENCE) on clean polls before EarlyReleaseCarryOver
+        // strips #EXT-X-TWITCH-LIVE-SEQUENCE, and keep it frozen during an ad break.
+        if (!haveAdTags && !streamInfo.IsShowingAd) {
+            const mainDiff = getPlaylistLiveSeqDiff(textStr);
+            if (mainDiff !== null) { streamInfo.MainLiveSeqDiff = mainDiff; }
+        }
         // EarlyAdRelease: a main playlist released during the break stays released after it. Twitch
         // keeps the ad block for ~15 more polls, and serving those raw would lower MEDIA-SEQUENCE
         // under the player whenever no reload follows the break. Ends when there is nothing left
@@ -2367,6 +2667,12 @@ twitch-videoad.js text/javascript
                 streamInfo.AllBackupsAdLadenAt = 0;
                 streamInfo.HeldSessionRecheck = null;
                 streamInfo.MainHeldForAdsAt = 0;
+                streamInfo.BreakLiveSeqDiff = null;
+                if (streamInfo.BackupSeqOffsets) { streamInfo.BackupSeqOffsets.clear(); }
+                if (!Number.isFinite(streamInfo.MainLiveSeqDiff)) {
+                    const breakStartDiff = getPlaylistLiveSeqDiff(textStr);
+                    if (breakStartDiff !== null) { streamInfo.MainLiveSeqDiff = breakStartDiff; }
+                }
                 streamInfo.LoggedEarlyReloadSkipThisBreak = false;
                 streamInfo.EarlyReleasedSources.clear();
                 streamInfo.EarlyReleaseCarryOver = false;
@@ -2701,6 +3007,7 @@ twitch-videoad.js text/javascript
             const holdingLastResort = streamInfo.AllBackupsAdLadenAt > 0
                 && ((Date.now() - streamInfo.AllBackupsAdLadenAt) < lastResortHoldMs || !!heldSessionDue)
                 && !!streamInfo.LastCommittedBackupPlayerType
+                && !(streamInfo.MainHeldForAdsAt > 0)
                 && !!streamInfo.BackupEncodingsM3U8Cache[streamInfo.LastCommittedBackupPlayerType];
             // On a held poll the reorders below are discarded, so they are skipped: their log
             // lines would describe a search order that is not used. The same holds for the
@@ -2927,10 +3234,25 @@ twitch-videoad.js text/javascript
                                         const backupEdgeAt = getPlaylistEdgeMs(m3u8Text);
                                         if (mainEdgeAt > 0 && backupEdgeAt > 0) { backupBehindMs = mainEdgeAt - backupEdgeAt; }
                                     }
-                                    const backupUsable = !backupHasAds && !(backupBehindMs > 20000);
-                                    if (!backupHasAds && !backupUsable && !streamInfo.BreakCommitNotes.has('behind:' + playerType)) {
-                                        streamInfo.BreakCommitNotes.add('behind:' + playerType);
-                                        console.log('[AD DEBUG] Backup stream (' + playerType + ') has no ad but runs ' + (backupBehindMs / 1000).toFixed(1) + 's behind main — trying the next type');
+                                    let backupUnalignable = false;
+                                    if (!backupHasAds && !(backupBehindMs > 20000) && !isEnhanced && IsAdStrippingEnabled) {
+                                        const mSeqCheck = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
+                                        const bSeqCheck = parseInt((m3u8Text.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
+                                        const mEndCheck = mSeqCheck + (textStr.match(/^#EXTINF:/gm) || []).length;
+                                        const bEndCheck = bSeqCheck + (m3u8Text.match(/^#EXTINF:/gm) || []).length;
+                                        if ((Number.isFinite(mSeqCheck) && Number.isFinite(bSeqCheck) && bSeqCheck < mSeqCheck - 10)
+                                            || (Number.isFinite(mEndCheck) && Number.isFinite(bEndCheck) && bEndCheck > mEndCheck + 10)) {
+                                            if (!renumberBackupPlaylist(textStr, m3u8Text, streamInfo, playerType, encodingsM3u8, true)) {
+                                                backupUnalignable = true;
+                                            }
+                                        }
+                                    }
+                                    const backupUsable = !backupHasAds && !(backupBehindMs > 20000) && !backupUnalignable;
+                                    if (!backupHasAds && !backupUsable && !streamInfo.BreakCommitNotes.has((backupUnalignable ? 'unalign:' : 'behind:') + playerType)) {
+                                        streamInfo.BreakCommitNotes.add((backupUnalignable ? 'unalign:' : 'behind:') + playerType);
+                                        console.log('[AD DEBUG] Backup stream (' + playerType + ') has no ad but '
+                                            + (backupUnalignable ? 'cannot be aligned with main\'s numbering' : 'runs ' + (backupBehindMs / 1000).toFixed(1) + 's behind main')
+                                            + ' — trying the next type');
                                     }
                                     if (playerType == FallbackPlayerType) {
                                         fallbackM3u8 = m3u8Text;
@@ -3038,7 +3360,9 @@ twitch-videoad.js text/javascript
             if ((holdingLastResort || streamInfo.MainHeldForAdsAt > 0) && heldRecheck && (!backupM3u8 || backupCommitHasAds) && !isEnhanced) {
                 // A session one look into confirming goes first, then the one looked at longest ago, so every session
                 // is seen within a couple of polls rather than the same 4 every time (upstream orders them so too).
-                const heldCandidates = [...heldRecheck.sessions].filter((entry) => !holdingLastResort || entry[0] !== streamInfo.LastCommittedBackupPlayerType)
+                const recheckMainAdEnd = Math.max(streamInfo.AdPodEndAt || 0, streamInfo.AdDeclaredEndAt || 0);
+                const heldCandidates = [...heldRecheck.sessions].filter((entry) => (!holdingLastResort || entry[0] !== streamInfo.LastCommittedBackupPlayerType)
+                    && !(recheckMainAdEnd > 0 && entry[1].adEnd > 0 && (recheckMainAdEnd - entry[1].adEnd) < 4000))
                     .sort((a, b) => ((b[1].cleanEdge > 0) - (a[1].cleanEdge > 0)) || (a[1].lookedAt - b[1].lookedAt)).slice(0, 4);
                 const heldLooks = await Promise.all(heldCandidates.map(async (entry) => {
                     try {
@@ -3124,40 +3448,68 @@ twitch-videoad.js text/javascript
             // blanked, so the numbering never jumps and the early release continues into live. Not on HEVC/AV1,
             // where a blanked segment is error 4000. Backups that share main's numbering (within 10 either way) and are dated within 20s of it are never affected.
             if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {
-                const mainSeqNow = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
-                const backupSeqNow = parseInt((backupM3u8.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
-                const numberedBehind = Number.isFinite(mainSeqNow) && Number.isFinite(backupSeqNow) && backupSeqNow < mainSeqNow - 10;
-                // The same rule on Twitch's own clock (68.5.127 / 715.0.88): a backup whose newest segment is
-                // dated more than 20s before main's is behind live, whatever its numbering. The player lines
-                // the two up by stream time, so at the release it skips the gap: on 2026-12-09 a clean
-                // signed-out autoplay backup served a whole break, then the player jumped 63.6s forward
-                // (buffered 1541.4-1571.3, then 1634.9-1646.9) when main came back. Every other release
-                // switch logged lined up within 2.8-6.0s, so 20s is well clear of normal.
+                // Stale backup check on Twitch's own clock (68.5.127 / 715.0.88): a backup whose newest segment is
+                // dated more than 20s before main's is behind live, whatever its numbering; renumbering cannot fix stale video.
                 const mainEdgeMs = getPlaylistEdgeMs(textStr);
                 const backupEdgeMs = getPlaylistEdgeMs(backupM3u8);
                 const edgeBehindMs = mainEdgeMs > 0 && backupEdgeMs > 0 ? mainEdgeMs - backupEdgeMs : 0;
-                const edgeBehind = !numberedBehind && edgeBehindMs > 20000;
-                // And numbered far ahead (68.5.130 / 715.0.91): a main session opened during a pre-roll is numbered from 0,
-                // while signed-out backup sessions are numbered like a stream in progress, thousands higher, for the rest
-                // of the page session. Every switch then crosses that gap: on 2026-12-09 (sugarfree) the player froze 6.1s
-                // going onto such a backup and 29.9s coming back to main when it was held, until a reload. Compared on the
-                // newest segment of each, because main's MEDIA-SEQUENCE stands still through an ad while a backup's moves on.
-                const mainEndNow = mainSeqNow + (textStr.match(/^#EXTINF:/gm) || []).length;
-                const backupEndNow = backupSeqNow + (backupM3u8.match(/^#EXTINF:/gm) || []).length;
-                const numberedAhead = !numberedBehind && !edgeBehind && Number.isFinite(mainEndNow) && Number.isFinite(backupEndNow) && backupEndNow > mainEndNow + 10;
-                if (numberedBehind || edgeBehind || numberedAhead) {
+                const edgeBehind = edgeBehindMs > 20000;
+                // D2: When every backup type has ads (last-resort ad-laden backup), do not switch off main unless the
+                // backup's ad ends meaningfully sooner than main's: switching onto an equal-or-longer ad (often 360p
+                // autoplay) buys nothing and adds a splice + quality drop.
+                let adNotSooner = false;
+                let adNotSoonerNote = '';
+                if (!edgeBehind && backupCommitHasAds) {
+                    const mainAdEnd = Math.max(streamInfo.AdPodEndAt || 0, streamInfo.AdDeclaredEndAt || 0);
+                    if (mainAdEnd > 0) {
+                        const bAdWin = getDeclaredAdWindow(backupM3u8);
+                        const bAdEnd = Math.max(bAdWin.podEndMs, bAdWin.endMs);
+                        if (!(bAdEnd > 0) || bAdEnd >= mainAdEnd - 2000) {
+                            adNotSooner = true;
+                            const diffSec = bAdEnd > 0 ? (bAdEnd - mainAdEnd) / 1000 : NaN;
+                            adNotSoonerNote = !Number.isFinite(diffSec) ? 'has its own ad with no declared end'
+                                : diffSec >= 0.5 ? 'has its own ad ending ' + diffSec.toFixed(1) + 's after main\'s'
+                                    : 'has its own ad ending with main\'s';
+                        }
+                    }
+                }
+                let numberedBehind = false;
+                let numberedAhead = false;
+                let mainSeqNow = NaN, backupSeqNow = NaN, mainEndNow = NaN, backupEndNow = NaN;
+                if (!edgeBehind && !adNotSooner) {
+                    const backupSessionKey = (streamInfo.BackupEncodingsM3U8Cache && streamInfo.BackupEncodingsM3U8Cache[backupPlayerType]) || heldServedMaster || '';
+                    const renum = renumberBackupPlaylist(textStr, backupM3u8, streamInfo, backupPlayerType, backupSessionKey);
+                    if (renum) {
+                        backupM3u8 = renum.text;
+                        if ((renum.offset !== 0 || renum.dropped > 0) && !streamInfo.BreakCommitNotes.has('renum:' + backupPlayerType)) {
+                            streamInfo.BreakCommitNotes.add('renum:' + backupPlayerType);
+                            console.log('[AD DEBUG] Renumbered ' + backupPlayerType + ' backup into main\'s numbering (' + renum.method + ', offset ' + (renum.offset > 0 ? '+' : '') + renum.offset
+                                + ', MEDIA-SEQUENCE ' + renum.fromSeq + ' -> ' + renum.toSeq + (renum.dropped > 0 ? ', trimmed ' + renum.dropped + ' leading segment(s)' : '') + ')');
+                        }
+                    } else {
+                        mainSeqNow = parseInt((textStr.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
+                        backupSeqNow = parseInt((backupM3u8.match(/#EXT-X-MEDIA-SEQUENCE:(\d+)/) || [])[1], 10);
+                        numberedBehind = Number.isFinite(mainSeqNow) && Number.isFinite(backupSeqNow) && backupSeqNow < mainSeqNow - 10;
+                        mainEndNow = mainSeqNow + (textStr.match(/^#EXTINF:/gm) || []).length;
+                        backupEndNow = backupSeqNow + (backupM3u8.match(/^#EXTINF:/gm) || []).length;
+                        numberedAhead = !numberedBehind && Number.isFinite(mainEndNow) && Number.isFinite(backupEndNow) && backupEndNow > mainEndNow + 10;
+                    }
+                }
+                if (numberedBehind || edgeBehind || numberedAhead || adNotSooner) {
                     if (!streamInfo.BreakCommitNotes.has('mainheld')) {
                         streamInfo.BreakCommitNotes.add('mainheld');
                         console.log('[AD DEBUG] Holding the main stream through the ad: the ' + backupPlayerType + ' backup '
-                            + (numberedBehind
-                                ? 'is a separate session numbered from segment ' + backupSeqNow + ', main is at ' + mainSeqNow + ', and a player switched to it would wait for segments it already has'
-                                : numberedAhead
-                                    ? 'is numbered far ahead of main (its newest segment #' + backupEndNow + ', main\'s #' + mainEndNow + '), and a player switched to it and back would wait for segments it already has'
-                                    : 'runs ' + (edgeBehindMs / 1000).toFixed(1) + 's behind main (newest segment dated that much earlier), and the player would skip that much of the stream when main returns')
+                            + (adNotSooner
+                                ? adNotSoonerNote + ', so keeping main at full quality instead of switching'
+                                : numberedBehind
+                                    ? 'is a separate session numbered from segment ' + backupSeqNow + ', main is at ' + mainSeqNow + ', and a player switched to it would wait for segments it already has'
+                                    : numberedAhead
+                                        ? 'is numbered far ahead of main (its newest segment #' + backupEndNow + ', main\'s #' + mainEndNow + '), and a player switched to it and back would wait for segments it already has'
+                                        : 'runs ' + (edgeBehindMs / 1000).toFixed(1) + 's behind main (newest segment dated that much earlier), and the player would skip that much of the stream when main returns')
                             + (streamInfo.AdBreakStartedAt ? ' (' + ((Date.now() - streamInfo.AdBreakStartedAt) / 1000).toFixed(1) + 's into the break)' : ''));
                     }
                     streamInfo.MainHeldForAdsAt = Date.now();
-                    streamInfo.AllBackupsAdLadenAt = 0;// the backup hold and its recheck would only offer such sessions again
+                    if (!adNotSooner) { streamInfo.AllBackupsAdLadenAt = 0; }// keep AllBackupsAdLadenAt when held for D2 (every type truly had ads); clear on numbering/edge refusal
                     streamInfo.ActiveBackupPlayerType = null;// the banner and later commits must not name a backup no longer served
                     streamInfo.LastServedBackupM3u8 = null;// nor may the release log describe a switch from one
                     backupM3u8 = null;
@@ -3201,6 +3553,7 @@ twitch-videoad.js text/javascript
                     if (switchNote) { console.log('[AD DEBUG] Switch from main to the ' + backupPlayerType + ' backup — ' + switchNote); }
                 }
                 textStr = backupM3u8;
+                streamInfo.ServedSource = backupPlayerType;
                 streamInfo.LastCommittedBackupPlayerType = backupPlayerType;
                 noteBackupCommit(streamInfo, backupPlayerType, backupCommitReason, backupCommitHasAds, backupCommitFresh);
                 if (streamInfo.ActiveBackupPlayerType != backupPlayerType) {
@@ -3255,7 +3608,7 @@ twitch-videoad.js text/javascript
                         // FastAutoplayFirstTry signal: only flag SSAI-uniform when 4 Source types
                         // were probed and all contaminated. Pinned-from-prior-break (sourceTried==0)
                         // doesn't add new info.
-                        if (FastAutoplayFirstTry && sourceTried >= 4) {
+                        if (FastAutoplayFirstTry && sourceTried >= 4 && !backupCommitHasAds) {
                             streamInfo.LastBreakUsedEscapeHatch = true;
                             // Full probe just ran — reset re-probe counter
                             streamInfo.FastAutoplayConsecutive = 0;
@@ -3309,7 +3662,9 @@ twitch-videoad.js text/javascript
             const allBackupsAdLaden = streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0;// a reload is a fresh session with its own ad either way
             if (allBackupsAdLaden && EarlyReloadPollThreshold > 0 && (streamInfo.ConsecutiveAllStrippedPolls || 0) >= effectiveThreshold && !streamInfo.LoggedEarlyReloadSkipThisBreak) {
                 streamInfo.LoggedEarlyReloadSkipThisBreak = true;
-                console.log('[AD DEBUG] Early reload skipped — every backup type had ads, so a new session would too; holding the backup instead');
+                console.log(streamInfo.AllBackupsAdLadenAt > 0
+                    ? '[AD DEBUG] Early reload skipped — every backup type had ads, so a new session would too; holding the backup instead'
+                    : '[AD DEBUG] Early reload skipped — holding the main stream through the ad (no usable backup in step with it)');
             }
             // As on the sticky path: no early reload within 3s of a reload, which already replaces the player.
             const ownEarlyReload = streamInfo.EarlyReloadSentAt > 0 && streamInfo.LastPlayerReload >= streamInfo.EarlyReloadSentAt && streamInfo.LastPlayerReload - streamInfo.EarlyReloadSentAt < 5000;
@@ -3513,6 +3868,8 @@ twitch-videoad.js text/javascript
                 streamInfo.AllBackupsAdLadenAt = 0;
                 streamInfo.HeldSessionRecheck = null;// read by the held-sessions line above
                 streamInfo.MainHeldForAdsAt = 0;
+                streamInfo.BreakLiveSeqDiff = null;
+                if (streamInfo.BackupSeqOffsets) { streamInfo.BackupSeqOffsets.clear(); }
                 streamInfo.LoggedEarlyReloadSkipThisBreak = false;
                 streamInfo.EarlyReleaseCarryOver = streamInfo.EarlyReleasedSources.has('main');
                 streamInfo.EarlyReleasedSources.clear();
