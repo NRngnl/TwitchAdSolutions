@@ -4,7 +4,7 @@ Fork of pixeltris/TwitchAdSolutions (archived). Remote `origin` = pixeltris, rem
 
 ## Worker Blob Serialization (CRITICAL)
 
-Functions serialized via `.toString()` into the Web Worker blob CANNOT reference outer-scope variables. This includes: `processM3U8`, `stripAdSegments`, `hookWorkerFetch`, `getAccessToken`, `gqlRequest`, `hasAdTags`, `getMatchedAdSignifiers`, `notifyAdComplete`, `getStreamUrlForResolution`, `parseAttributes`, `getServerTimeFromM3u8`, `replaceServerTimeInM3u8`, `pruneStreamInfos`, `createStreamInfo`, `getWasmWorkerJs`, `videoCodecFamily`, `removeClientSideAdSlotMarkers`, `fetchWithTimeout`, `absolutizePlaylistUris`, `redactPlaylistForCapture`, `capturePlaylistPoll`, `capturePostPoll`, `getDeclaredAdWindow`, `getPlaylistEdgeMs`, `armCaptureForCsai`, `getLiveMarkerAdOver`, `getHeldAdSegmentUrls`, `reportUnmarkedAdSegments`, `describeVariant`, `noteBackupCommit`, `describeReleaseJump`, `describeBackupSwitch`, `noteSignedOutBackupFailure`, `getPlaylistLiveSeqDiff`, `renumberBackupPlaylist`, `markSourceSwitch`.
+Functions serialized via `.toString()` into the Web Worker blob CANNOT reference outer-scope variables. This includes: `processM3U8`, `stripAdSegments`, `hookWorkerFetch`, `getAccessToken`, `gqlRequest`, `hasAdTags`, `getMatchedAdSignifiers`, `notifyAdComplete`, `getStreamUrlForResolution`, `parseAttributes`, `getServerTimeFromM3u8`, `replaceServerTimeInM3u8`, `pruneStreamInfos`, `createStreamInfo`, `getWasmWorkerJs`, `videoCodecFamily`, `removeClientSideAdSlotMarkers`, `removeStitchedAdMarkers`, `fetchWithTimeout`, `absolutizePlaylistUris`, `redactPlaylistForCapture`, `capturePlaylistPoll`, `capturePostPoll`, `getDeclaredAdWindow`, `getPlaylistEdgeMs`, `armCaptureForCsai`, `getLiveMarkerAdOver`, `getHeldAdSegmentUrls`, `reportUnmarkedAdSegments`, `describeVariant`, `noteBackupCommit`, `describeReleaseJump`, `describeBackupSwitch`, `noteSignedOutBackupFailure`, `getPlaylistLiveSeqDiff`, `renumberBackupPlaylist`, `markSourceSwitch`.
 
 `absolutizePlaylistUris` has to wrap **every** place a foreign playlist's text reaches the player. vaft has one such site (the backup variant fetch); video-swap-new has **three** â€” the backup variant fetch, the cached-backup shortcut, and the served backup **master**, which vaft never does. The backup master's base is `streamInfo.BackupEncodingsUrl`, stored beside `BackupEncodings`. The primary's own master is deliberately not rewritten: the player resolves it against that very request, so a rewrite could only introduce a difference.
 
@@ -55,7 +55,7 @@ uBlock files have `twitch-videoad.js text/javascript` as line 1 (not valid JS â€
 
 ## Versions
 
-Bump `@version` (userscript header) and `ourTwitchAdSolutionsVersion` together for functional changes. Current: vaft 68.5.145/231, video-swap-new 1.116/84, strip 1.22/39, twitch-brave-fix 1.3.4. Testing: vaft 715.0.106/821, video-swap-new -/649. (`1.101` follows `1.100`, which followed `1.99`: userscript managers compare version segments numerically, so 100 > 99.)
+Bump `@version` (userscript header) and `ourTwitchAdSolutionsVersion` together for functional changes. Current: vaft 68.5.146/232, video-swap-new 1.116/84, strip 1.22/39, twitch-brave-fix 1.3.4. Testing: vaft 715.0.107/822, video-swap-new -/649. (`1.101` follows `1.100`, which followed `1.99`: userscript managers compare version segments numerically, so 100 > 99.)
 
 ## localStorage Config
 

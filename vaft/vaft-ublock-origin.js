@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 231;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 232;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -497,6 +497,7 @@ twitch-videoad.js text/javascript
                     ${markSourceSwitch.toString()}
                     ${fetchWithTimeout.toString()}
                     ${removeClientSideAdSlotMarkers.toString()}
+                    ${removeStitchedAdMarkers.toString()}
                     ${processM3U8.toString()}
                     ${hookWorkerFetch.toString()}
                     ${declareOptions.toString()}
@@ -1936,7 +1937,35 @@ twitch-videoad.js text/javascript
         }
         return out;
     }
-    // Find the closest matching stream URL for a given resolution from a master m3u8
+    // Strip stitched-ad / ad-quartile / maf-ad / non-live twitch-stream-source DATERANGE lines
+    // from media playlists we serve to the player. Keeping leftover CLASS="twitch-stitched-ad"
+    // markers makes Twitch mount VideoAdOverlay ("Ad (2:40)", "Learn More", PBP) and keeps
+    // player-level uBO ad filters hiding <video> across ~15 LiveMarkerBreakEnd polls. Detection
+    // (hasAdTags, notifyAdComplete, getDeclaredAdWindow, getLiveMarkerAdOver) runs on raw textStr
+    // before this. Preserves STREAM-SOURCE="live" and session metadata. Serialized into the
+    // worker blob — must not reference outer-scope variables.
+    function removeStitchedAdMarkers(textStr) {
+        if (typeof textStr !== 'string') { return textStr; }
+        if (!textStr.includes('#EXTINF:') || textStr.includes('#EXT-X-STREAM-INF')) { return textStr; }
+        if (!textStr.includes('twitch-stitched-ad') && !textStr.includes('twitch-ad-quartile') && !textStr.includes('twitch-maf-ad') && !textStr.includes('twitch-stream-source')) { return textStr; }
+        let removed = 0;
+        const out = textStr.replace(/^#EXT-X-DATERANGE:[^\r\n]*(?:\r?\n|$)/gm, (line) => {
+            if (/CLASS="twitch-(?:stitched-ad|ad-quartile|maf-ad)"/.test(line)
+                || (line.indexOf('CLASS="twitch-stream-source"') !== -1 && line.indexOf('STREAM-SOURCE="live"') === -1)) {
+                removed++;
+                return '';
+            }
+            return line;
+        });
+        if (removed > 0) {
+            const before = removeStitchedAdMarkers.count || 0;
+            const total = (removeStitchedAdMarkers.count = before + removed);
+            if (before === 0 || Math.floor(before / 50) !== Math.floor(total / 50)) {
+                console.log('[AD DEBUG] Removed ' + removed + ' stitched-ad/break DATERANGE marker(s) from the served playlist — prevents stale ad UI and player-hiding filters | ' + total + ' removed this session');
+            }
+        }
+        return out;
+    }
     // Video codec family from an m3u8 CODECS attribute. Returns 'unknown' for a missing or
     // unrecognised attribute rather than throwing — a variant without CODECS used to blow up
     // the raw .startsWith() checks below and hang the master-playlist fetch. Ported from
@@ -2631,6 +2660,9 @@ twitch-videoad.js text/javascript
             const carried = earlyReleasePlaylist(textStr, 1);
             if (carried) { textStr = carried.text; } else { streamInfo.EarlyReleaseCarryOver = false; }
         }
+        if (rawAdTags && !haveAdTags && !streamInfo.IsShowingAd) {
+            textStr = removeStitchedAdMarkers(textStr);
+        }
         if (haveAdTags) {
             // Bounce-tolerant reset: keep PendingAdEndAt alive across short flips back to ad-marked
             // so the slow-path max-wait gate can still fire when bouncing markers prevent
@@ -2814,7 +2846,7 @@ twitch-videoad.js text/javascript
             const currentResolution = streamInfo.Urls[url];
             if (!currentResolution) {
                 console.log('Ads will leak due to missing resolution info for ' + url);
-                return stripAdSegments(textStr, false, streamInfo);
+                return removeStitchedAdMarkers(stripAdSegments(textStr, false, streamInfo));
             }
             // AV1 parity: v68.5.0 added AV1 ('av0*') to the ModifiedM3U8 build on the master
             // side, but this media-playlist trigger still only matched hev/hvc — so a
@@ -2853,7 +2885,7 @@ twitch-videoad.js text/javascript
             }
             if (streamInfo.CsaiOnlyThisBreak && !streamInfo.IsUsingModifiedM3U8) {
                 if (IsAdStrippingEnabled) {
-                    textStr = stripAdSegments(textStr, false, streamInfo);
+                    textStr = removeStitchedAdMarkers(stripAdSegments(textStr, false, streamInfo));
                 }
                 // Early reload during prolonged freeze — mirrors the check in the normal
                 // backup-search path which we'd otherwise skip entirely by returning early
@@ -2925,7 +2957,7 @@ twitch-videoad.js text/javascript
                 streamInfo.CsaiOnlyThisBreak = true;// Mark break as confirmed CSAI so subsequent polls stay on the fast path
                 console.log('[AD DEBUG] CSAI fast path — all segments live, skipping backup search');
                 if (IsAdStrippingEnabled) {
-                    textStr = stripAdSegments(textStr, false, streamInfo);
+                    textStr = removeStitchedAdMarkers(stripAdSegments(textStr, false, streamInfo));
                 }
                 postMessage({
                     key: 'UpdateAdBlockBanner',
@@ -3631,6 +3663,7 @@ twitch-videoad.js text/javascript
                     textStr = applyEarlyAdRelease(textStr, streamInfo, backupPlayerType);
                 }
                 textStr = stripAdSegments(textStr, stripEnhanced, streamInfo);
+                textStr = removeStitchedAdMarkers(textStr);
             } else if (!backupM3u8) {
                 console.log('[AD DEBUG] Ad stripping disabled and no backup — ads WILL show');
             }
@@ -3697,6 +3730,9 @@ twitch-videoad.js text/javascript
                     if (jump) { console.log('[AD DEBUG] Early release switch from the ' + (streamInfo.LastCommittedBackupPlayerType || 'committed') + ' backup to main — ' + jump); }
                     streamInfo.LastServedBackupM3u8 = null;
                 }
+            }
+            if (rawAdTags) {
+                textStr = removeStitchedAdMarkers(textStr);
             }
             // Mark first candidate-end timestamp on the first clean poll seen this break,
             // so the slow-path max-wait gate below can fire even if subsequent polls bounce
@@ -5423,11 +5459,100 @@ twitch-videoad.js text/javascript
         }
         return '';
     }
+    // Keep Twitch's Stream Display Ad (SDA) squeezeback/lower-third/left-third/vertical-video
+    // layout from zooming the video player smaller, and hide the SDA wrapper immediately from
+    // frame 0. Scoped to .video-player so we do not trip Twitch's document.body adsbox probe.
+    // Re-checked in hideTwitchAdOverlays() in case Twitch's SPA replaces <head>.
+    function ensureSdaNoShrinkStyle() {
+        try {
+            if (typeof document === 'undefined' || document.getElementById('tas-sda-layout-fix')) { return; }
+            const parent = document.head || document.documentElement;
+            if (!parent) { return; }
+            const style = document.createElement('style');
+            style.id = 'tas-sda-layout-fix';
+            style.textContent = '[data-test-selector="sda-wrapper"], [data-test-selector="shoppable-sda-wrapper"], .video-player .stream-display-ad__wrapper, [class*="pushdown-sda__"] { display: none !important; } [class*="video-player--stream-display-ad"] { width: 100% !important; height: 100% !important; inset: 0 !important; inset-inline-start: 0 !important; inset-inline-end: 0 !important; top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important; transform: none !important; transition: none !important; }';
+            parent.appendChild(style);
+        } catch {}
+    }
+    // Strip SDA shrink classes and inline resize styles directly from DOM nodes. Page-origin
+    // CSS loses to uBO user-origin cosmetic filters matching .video-player--stream-display-ad*,
+    // and Twitch still writes inline width/height/inset-inline-* onto [data-a-target="video-ref"]
+    // for outstream vertical video even when uBO is active. Main scope only.
+    function neutralizeSdaLayout(root) {
+        if (neutralizeSdaLayout.running) { return; }
+        const scope = root || (typeof document !== 'undefined' ? document : null);
+        if (!scope || typeof scope.querySelectorAll !== 'function') { return; }
+        neutralizeSdaLayout.running = true;
+        try {
+            let hadSdaClass = false;
+            const stripClasses = (el) => {
+                if (!el || !el.classList || typeof el.classList.remove !== 'function') { return; }
+                const toRemove = [];
+                for (let j = 0; j < el.classList.length; j++) {
+                    const cls = el.classList[j];
+                    if (typeof cls === 'string' && cls.indexOf('video-player--stream-display-ad') === 0) {
+                        toRemove.push(cls);
+                    }
+                }
+                for (let j = 0; j < toRemove.length; j++) {
+                    el.classList.remove(toRemove[j]);
+                    hadSdaClass = true;
+                }
+            };
+            stripClasses(scope);
+            const sdaNodes = scope.querySelectorAll('[class*="video-player--stream-display-ad"]');
+            for (let i = 0; i < sdaNodes.length; i++) { stripClasses(sdaNodes[i]); }
+            const resetVideoRef = (el) => {
+                const st = el && el.style;
+                if (!st || typeof st.getPropertyValue !== 'function' || typeof st.removeProperty !== 'function') { return; }
+                const widthVal = st.getPropertyValue('width') || '';
+                const heightVal = st.getPropertyValue('height') || '';
+                const insetStart = st.getPropertyValue('inset-inline-start') || '';
+                const insetEnd = st.getPropertyValue('inset-inline-end') || '';
+                const hasInlineShrink = !!(insetStart || insetEnd || /calc\(/.test(widthVal) || /calc\(/.test(heightVal));
+                if (!hadSdaClass && !hasInlineShrink) { return; }
+                const props = ['width', 'height', 'inset-inline-start', 'inset-inline-end', 'top', 'left', 'right', 'bottom', 'transform', 'transition'];
+                for (let p = 0; p < props.length; p++) {
+                    if (st.getPropertyValue(props[p])) { st.removeProperty(props[p]); }
+                }
+            };
+            if (typeof scope.getAttribute === 'function' && scope.getAttribute('data-a-target') === 'video-ref') {
+                resetVideoRef(scope);
+            }
+            const videoRefs = scope.querySelectorAll('[data-a-target="video-ref"]');
+            for (let i = 0; i < videoRefs.length; i++) { resetVideoRef(videoRefs[i]); }
+        } finally {
+            neutralizeSdaLayout.running = false;
+        }
+    }
+    // Watch only the active .video-player subtree for class/style mutations so SDA shrink states
+    // are neutralized on the same microtask without observing chat or sidebar churn. Main scope only.
+    function ensureSdaLayoutObserver(playerRoot) {
+        try {
+            if (!playerRoot || typeof MutationObserver === 'undefined') { return; }
+            if (ensureSdaLayoutObserver.target === playerRoot && ensureSdaLayoutObserver.observer) { return; }
+            if (ensureSdaLayoutObserver.observer) {
+                ensureSdaLayoutObserver.observer.disconnect();
+                ensureSdaLayoutObserver.observer = null;
+                ensureSdaLayoutObserver.target = null;
+            }
+            const observer = new MutationObserver(() => {
+                try { neutralizeSdaLayout(playerRoot); } catch {}
+            });
+            observer.observe(playerRoot, { attributes: true, attributeFilter: ['class', 'style'], subtree: true });
+            ensureSdaLayoutObserver.observer = observer;
+            ensureSdaLayoutObserver.target = playerRoot;
+            neutralizeSdaLayout(playerRoot);
+        } catch {}
+    }
     // Hide Twitch's ad break / Turbo promo / stream display ad overlays when we're already blocking ads
     function hideTwitchAdOverlays() {
+        ensureSdaNoShrinkStyle();
         if (!cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) return;
+        neutralizeSdaLayout(cachedPlayerRootDiv);
+        ensureSdaLayoutObserver(cachedPlayerRootDiv);
         // Hide stream display ad (SDA) wrapper
-        const sdaElements = document.querySelectorAll('[data-test-selector="sda-wrapper"]');
+        const sdaElements = document.querySelectorAll('[data-test-selector="sda-wrapper"], [data-test-selector="shoppable-sda-wrapper"]');
         for (let i = 0; i < sdaElements.length; i++) {
             if (!sdaElements[i].dataset.tasHidden) {
                 sdaElements[i].dataset.tasHidden = '';
@@ -6520,6 +6645,7 @@ twitch-videoad.js text/javascript
             (document.head || document.documentElement).appendChild(style);
         }
     } catch {}
+    ensureSdaNoShrinkStyle();
     console.log('[AD DEBUG] Config: ReloadPlayerAfterAd = ' + ReloadPlayerAfterAd + ', ForceAccessTokenPlayerType = ' + ForceAccessTokenPlayerType + ', PinBackupPlayerType = ' + PinBackupPlayerType);
     hookWindowWorker();
     hookFetch();

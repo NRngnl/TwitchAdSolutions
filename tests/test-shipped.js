@@ -11119,3 +11119,256 @@ function switchDiscontinuity() {
         });
     }
 }
+
+// 68.5.146 / 715.0.107: prevent Stream Display Ad (SDA) squeezeback/lower-third/left-third/vertical-video
+// classes and inline resize styles from shrinking/zooming the video player smaller, hide SDA wrappers
+// without tripping Twitch's document.body adsbox probe, and strip leftover stitched-ad DATERANGE lines
+// from served media playlists so stale ad UI / uBlock Origin player-hiding filters clear immediately.
+{
+    for (const file of VAFT) {
+        check(file + ': removeStitchedAdMarkers strips ad/non-live-source DATERANGEs, keeps live/session, dedupes logs, and is byte-identical', () => {
+            const fnSrc = extractFunction(file, 'removeStitchedAdMarkers');
+            assert.strictEqual(fnSrc, extractFunction('vaft/vaft.user.js', 'removeStitchedAdMarkers'));
+            const src = read(file);
+            assert.ok(src.includes('${removeStitchedAdMarkers.toString()}'), 'serialized into worker blob');
+            const logs = [];
+            const fn = new Function('console', fnSrc + '\nreturn removeStitchedAdMarkers;')({ log: (m) => logs.push(m) });
+            const media = [
+                '#EXTM3U',
+                '#EXT-X-MEDIA-SEQUENCE:100',
+                '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",DURATION=30.0',
+                '#EXT-X-DATERANGE:ID="q1",CLASS="twitch-ad-quartile",DURATION=7.5',
+                '#EXT-X-DATERANGE:ID="m1",CLASS="twitch-maf-ad",DURATION=15.0',
+                '#EXT-X-DATERANGE:ID="ss-ad",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="ad"',
+                '#EXT-X-DATERANGE:ID="ss-live",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="live"',
+                '#EXT-X-DATERANGE:ID="sess",CLASS="twitch-session",START-DATE="2026-12-19T00:00:00.000Z"',
+                '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-19T00:00:00.000Z"',
+                '#EXT-X-DATERANGE:ID="assign",CLASS="twitch-assignment",START-DATE="2026-12-19T00:00:00.000Z"',
+                '#EXTINF:2.000,live',
+                'https://example.test/live100.ts'
+            ].join('\n') + '\n';
+            const out = fn(media);
+            assert.ok(!out.includes('twitch-stitched-ad'), 'stitched-ad dropped');
+            assert.ok(!out.includes('twitch-ad-quartile'), 'ad-quartile dropped');
+            assert.ok(!out.includes('twitch-maf-ad'), 'maf-ad dropped');
+            assert.ok(!out.includes('STREAM-SOURCE="ad"'), 'non-live stream-source dropped');
+            assert.ok(out.includes('STREAM-SOURCE="live"'), 'live stream-source kept');
+            assert.ok(out.includes('CLASS="twitch-session"'), 'session kept');
+            assert.ok(out.includes('CLASS="twitch-trigger"'), 'trigger kept');
+            assert.ok(out.includes('CLASS="twitch-assignment"'), 'assignment kept');
+            assert.ok(out.includes('live100.ts'), 'segment kept');
+            // Master playlist untouched.
+            const master = '#EXTM3U\n#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\nhttps://example.test/v.m3u8\n';
+            assert.strictEqual(fn(master), master, 'master playlist untouched');
+            // Clean playlist returns identical string.
+            const clean = '#EXTM3U\n#EXT-X-DATERANGE:ID="ss-live",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="live"\n#EXTINF:2.000,live\nhttps://example.test/live101.ts\n';
+            assert.strictEqual(fn(clean), clean, 'clean playlist untouched');
+            // CRLF line endings handled cleanly.
+            const crlfOut = fn('#EXTM3U\r\n#EXT-X-DATERANGE:ID="stitched-ad-9",CLASS="twitch-stitched-ad"\r\n#EXTINF:2.000,live\r\nhttps://example.test/live102.ts\r\n');
+            assert.ok(!crlfOut.includes('twitch-stitched-ad'), 'CRLF stitched-ad dropped');
+            assert.ok(crlfOut.includes('live102.ts'), 'CRLF segment kept');
+            // Counter-deduped logs: 120 single-marker removals log at 1, 51, 101 => 3 lines total.
+            const dedupeLogs = [];
+            const fnDedupe = new Function('console', fnSrc + '\nreturn removeStitchedAdMarkers;')({ log: (m) => dedupeLogs.push(m) });
+            const oneMarker = '#EXTM3U\n#EXT-X-DATERANGE:ID="stitched-ad-x",CLASS="twitch-stitched-ad"\n#EXTINF:2.000,live\nhttps://example.test/l.ts\n';
+            for (let i = 0; i < 120; i++) { fnDedupe(oneMarker); }
+            assert.strictEqual(dedupeLogs.length, 3, 'counter-deduped across 120 polls: ' + dedupeLogs.length);
+        });
+        check(file + ': processM3U8 drops leftover stitched-ad markers on LiveMarkerBreakEnd path when ad segments are gone', () => {
+            const pSrc = extractFunction(file, 'processM3U8');
+            const start = pSrc.indexOf('const rawAdTags = hasAdTags(textStr)');
+            const endMarker = 'if (rawAdTags && !haveAdTags && !streamInfo.IsShowingAd) {';
+            const endIdx = pSrc.indexOf(endMarker, start);
+            assert.ok(start > 0 && endIdx > start, 'LiveMarkerBreakEnd block not found in processM3U8');
+            const closeIdx = pSrc.indexOf('}', endIdx);
+            const block = pSrc.slice(start, closeIdx + 1);
+            // Also verify all 5 other call sites inside processM3U8 wrap served playlists.
+            assert.ok(pSrc.includes('return removeStitchedAdMarkers(stripAdSegments(textStr, false, streamInfo'), 'missing !currentResolution call site');
+            assert.ok((pSrc.match(/textStr = removeStitchedAdMarkers\(stripAdSegments\(textStr, false, streamInfo/g) || []).length === 2, 'missing sticky/CSAI call sites');
+            assert.ok(pSrc.includes('textStr = stripAdSegments(textStr, stripEnhanced, streamInfo') && pSrc.includes('textStr = removeStitchedAdMarkers(textStr);'), 'missing main strip call site');
+            assert.ok(pSrc.includes('if (rawAdTags) {\n                textStr = removeStitchedAdMarkers(textStr);\n            }'), 'missing else-if IsShowingAd leftover call site');
+            const deps = [
+                'declareOptions',
+                'hasAdTags',
+                'reportUnmarkedAdSegments',
+                'getLiveMarkerAdOver',
+                'getDeclaredAdWindow',
+                'getHeldAdSegmentUrls',
+                'parseAttributes',
+                'getPlaylistLiveSeqDiff',
+                'earlyReleasePlaylist',
+                'removeStitchedAdMarkers',
+                'createStreamInfo'
+            ].map((n) => extractFunction(file, n)).join('\n');
+            const runner = new Function(
+                'console',
+                deps + '\n'
+                + 'declareOptions(globalThis);\n'
+                + 'const scope = {};\n'
+                + 'declareOptions(scope);\n'
+                + 'const AdSignifiers = scope.AdSignifiers;\n'
+                + 'const AdSegmentCache = new Map();\n'
+                + 'const LiveMarkerBreakEnd = true;\n'
+                + 'const EarlyAdRelease = true;\n'
+                + 'const SimulatedAdsDepth = 0;\n'
+                + 'return function run(textStr) {\n'
+                + '    const streamInfo = createStreamInfo();\n'
+                + '    streamInfo.IsShowingAd = false;\n'
+                + '    streamInfo.LiveMarkerCleanPolls = 0;\n'
+                + '    ' + block + '\n'
+                + '    return { out: textStr, haveAdTags, rawAdTags, cleanPolls: streamInfo.LiveMarkerCleanPolls };\n'
+                + '};'
+            )({ log: () => {} });
+            // Ad ended 20s before first segment, NO ad segments listed (firstTrailingLive === 0).
+            const leftover = [
+                '#EXTM3U',
+                '#EXT-X-MEDIA-SEQUENCE:200',
+                '#EXT-X-DATERANGE:ID="stitched-ad-done",CLASS="twitch-stitched-ad",START-DATE="2026-12-19T00:00:00.000Z",DURATION=15.0',
+                '#EXT-X-DATERANGE:ID="ss-ad",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="ad"',
+                '#EXT-X-DATERANGE:ID="ss-live",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="live"',
+                '#EXT-X-PROGRAM-DATE-TIME:2026-12-19T00:00:35.000Z',
+                '#EXTINF:2.000,live',
+                'https://example.test/live200.ts',
+                '#EXT-X-PROGRAM-DATE-TIME:2026-12-19T00:00:37.000Z',
+                '#EXTINF:2.000,live',
+                'https://example.test/live201.ts'
+            ].join('\n') + '\n';
+            const res = runner(leftover);
+            assert.strictEqual(res.rawAdTags, true, 'rawAdTags detected');
+            assert.strictEqual(res.haveAdTags, false, 'counted clean by LiveMarkerBreakEnd');
+            assert.strictEqual(res.cleanPolls, 1, 'incremented LiveMarkerCleanPolls');
+            assert.ok(!res.out.includes('twitch-stitched-ad'), 'leftover stitched-ad marker dropped');
+            assert.ok(!res.out.includes('STREAM-SOURCE="ad"'), 'leftover non-live stream-source dropped');
+            assert.ok(res.out.includes('STREAM-SOURCE="live"'), 'live stream-source preserved');
+            assert.ok(res.out.includes('live200.ts'), 'live segment preserved');
+        });
+        check(file + ': ensureSdaNoShrinkStyle injects scoped idempotent no-shrink stylesheet and stays byte-identical', () => {
+            const src = read(file);
+            const fnSrc = extractFunction(file, 'ensureSdaNoShrinkStyle');
+            assert.strictEqual(fnSrc, extractFunction('vaft/vaft.user.js', 'ensureSdaNoShrinkStyle'));
+            assert.ok(src.includes('ensureSdaNoShrinkStyle();'), 'called at init / overlay tick');
+            const appended = [];
+            const byId = new Map();
+            const doc = {
+                head: { appendChild: (el) => { appended.push(el); if (el.id) { byId.set(el.id, el); } } },
+                documentElement: { appendChild: (el) => { appended.push(el); if (el.id) { byId.set(el.id, el); } } },
+                getElementById: (id) => byId.get(id) || null,
+                createElement: (tag) => ({ tagName: tag.toUpperCase(), id: '', textContent: '' })
+            };
+            const fn = new Function('document', fnSrc + '\nreturn ensureSdaNoShrinkStyle;')(doc);
+            fn();
+            fn();
+            assert.strictEqual(appended.length, 1, 'idempotent: only appended once');
+            assert.strictEqual(appended[0].id, 'tas-sda-layout-fix');
+            const css = appended[0].textContent;
+            assert.ok(css.includes('[class*="video-player--stream-display-ad"]'), 'locks SDA player size');
+            assert.ok(css.includes('width: 100% !important'), 'forces 100% width');
+            assert.ok(css.includes('height: 100% !important'), 'forces 100% height');
+            assert.ok(css.includes('inset: 0 !important'), 'locks inset');
+            assert.ok(css.includes('inset-inline-start: 0 !important'), 'locks inset-inline-start');
+            assert.ok(css.includes('inset-inline-end: 0 !important'), 'locks inset-inline-end');
+            assert.ok(css.includes('transform: none !important'), 'cancels SDA transform');
+            assert.ok(css.includes('[data-test-selector="sda-wrapper"]'), 'hides sda-wrapper');
+            assert.ok(css.includes('[data-test-selector="shoppable-sda-wrapper"]'), 'hides shoppable-sda-wrapper');
+            assert.ok(css.includes('.video-player .stream-display-ad__wrapper'), 'scopes stream-display-ad__wrapper to .video-player');
+            const unscoped = css.replace(/\.video-player \.stream-display-ad__wrapper/g, '');
+            assert.ok(!unscoped.includes('.stream-display-ad__wrapper'), 'must not match document.body adsbox probe');
+            // Falls back to documentElement when head is null at document-start.
+            const deAppended = [];
+            const docNoHead = {
+                head: null,
+                documentElement: { appendChild: (el) => deAppended.push(el) },
+                getElementById: () => null,
+                createElement: () => ({ id: '', textContent: '' })
+            };
+            new Function('document', fnSrc + '\nreturn ensureSdaNoShrinkStyle;')(docNoHead)();
+            assert.strictEqual(deAppended.length, 1, 'documentElement fallback');
+        });
+        check(file + ': neutralizeSdaLayout and ensureSdaLayoutObserver strip SDA classes and inline shrink styles cleanly', () => {
+            const nSrc = extractFunction(file, 'neutralizeSdaLayout');
+            const oSrc = extractFunction(file, 'ensureSdaLayoutObserver');
+            assert.strictEqual(nSrc, extractFunction('vaft/vaft.user.js', 'neutralizeSdaLayout'));
+            assert.strictEqual(oSrc, extractFunction('vaft/vaft.user.js', 'ensureSdaLayoutObserver'));
+            const makeEl = (classes, attrs, styleInit) => {
+                const classSet = new Set(classes);
+                const styleMap = new Map(Object.entries(styleInit || {}));
+                const removedProps = [];
+                const classList = {
+                    get length() { return classSet.size; },
+                    remove: (c) => classSet.delete(c),
+                    has: (c) => classSet.has(c)
+                };
+                const proxyClassList = new Proxy(classList, {
+                    get(target, prop) {
+                        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+                            return [...classSet][Number(prop)];
+                        }
+                        return target[prop];
+                    }
+                });
+                return {
+                    classList: proxyClassList,
+                    _classes: classSet,
+                    _style: styleMap,
+                    _removedProps: removedProps,
+                    getAttribute: (k) => (attrs && attrs[k]) || null,
+                    style: {
+                        getPropertyValue: (k) => styleMap.get(k) || '',
+                        removeProperty: (k) => { removedProps.push(k); styleMap.delete(k); }
+                    }
+                };
+            };
+            const sdaPlayer = makeEl(['video-player', 'video-player--stream-display-ad_squeezeback', 'video-player--stream-display-ad_vertical-video', 'video-player--stream-display-ad_lower-third', 'video-player--stream-display-ad_left-third'], {}, {});
+            const videoRefShrink = makeEl(['video-ref'], { 'data-a-target': 'video-ref' }, { width: 'calc(0.75 * 100%)', height: 'calc(1 * 100% - 80px)', 'inset-inline-start': '120px', 'inset-inline-end': '0px', transform: 'translateY(-50%)' });
+            const videoRefNormal = makeEl(['video-ref'], { 'data-a-target': 'video-ref' }, { opacity: '1', width: '100%' });
+            const makeRoot = (rootEl, sdaNodes, videoRefs) => ({
+                classList: rootEl.classList,
+                getAttribute: rootEl.getAttribute,
+                style: rootEl.style,
+                querySelectorAll: (sel) => {
+                    if (sel.includes('video-player--stream-display-ad')) { return sdaNodes; }
+                    if (sel.includes('video-ref')) { return videoRefs; }
+                    return [];
+                }
+            });
+            let observedCalls = 0;
+            let disconnectedCalls = 0;
+            let observerCb = null;
+            class FakeMO {
+                constructor(cb) { observerCb = cb; }
+                observe() { observedCalls++; }
+                disconnect() { disconnectedCalls++; }
+            }
+            const { neutralizeSdaLayout, ensureSdaLayoutObserver } = new Function('MutationObserver', nSrc + '\n' + oSrc + '\nreturn { neutralizeSdaLayout, ensureSdaLayoutObserver };')(FakeMO);
+            // Case 1: SDA classes on root + inline shrink styles on video-ref.
+            const root1 = makeRoot(sdaPlayer, [], [videoRefShrink]);
+            ensureSdaLayoutObserver(root1);
+            assert.strictEqual(observedCalls, 1, 'attached observer once');
+            assert.ok(sdaPlayer._classes.has('video-player'), 'kept base video-player class');
+            for (const c of ['video-player--stream-display-ad_squeezeback', 'video-player--stream-display-ad_vertical-video', 'video-player--stream-display-ad_lower-third', 'video-player--stream-display-ad_left-third']) {
+                assert.ok(!sdaPlayer._classes.has(c), 'removed ' + c);
+            }
+            assert.strictEqual(videoRefShrink._style.size, 0, 'cleared all inline shrink props');
+            const firstRemoveCount = videoRefShrink._removedProps.length;
+            neutralizeSdaLayout(root1);
+            assert.strictEqual(videoRefShrink._removedProps.length, firstRemoveCount, 'no redundant removeProperty on repeat');
+            // Case 2: Re-attaching to same root is a no-op.
+            ensureSdaLayoutObserver(root1);
+            assert.strictEqual(observedCalls, 1, 'did not duplicate observer');
+            assert.strictEqual(disconnectedCalls, 0, 'did not disconnect active observer');
+            // Case 3: Normal inline style without SDA class or shrink props is untouched.
+            const cleanRoot = makeRoot(makeEl(['video-player'], {}, {}), [], [videoRefNormal]);
+            ensureSdaLayoutObserver(cleanRoot);
+            assert.strictEqual(disconnectedCalls, 1, 'disconnected previous root observer');
+            assert.strictEqual(observedCalls, 2, 'observed new root');
+            assert.strictEqual(videoRefNormal._style.get('opacity'), '1', 'normal opacity untouched');
+            assert.strictEqual(videoRefNormal._style.get('width'), '100%', 'normal width untouched');
+            // Case 4: Inline-only shrink (OUTSTREAM_VERTICAL_VIDEO without class on node) triggers via observer.
+            videoRefNormal._style.set('inset-inline-start', '80px');
+            observerCb();
+            assert.ok(!videoRefNormal._style.has('inset-inline-start'), 'cleared inline-only inset-inline-start');
+            assert.ok(!videoRefNormal._style.has('width'), 'cleared width alongside inset-inline-start');
+            assert.strictEqual(videoRefNormal._style.get('opacity'), '1', 'unrelated opacity still untouched');
+        });
+    }
+}
