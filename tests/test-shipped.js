@@ -7251,80 +7251,168 @@ function recoveryCacheAge() {
 // during an ad gets its own pre-roll and is numbered from 0; mid-stream, a player handed it waits for numbers
 // above the ones it has (2026-12-08: embed at 0-26 against main at 213, paused 42s until a reload). Main is
 // then kept and its own ad blanked, with no snapshot or recovery replay, which would change the numbering.
-// Testing 715.0.105 (log-only): when the numbering check would refuse a backup, the log says what renumbering it by
-// Twitch's #EXT-X-TWITCH-LIVE-SEQUENCE would give (twizen-adblock renumbers its clean source that way).
+// 68.5.145 / 715.0.106: renumber backup playlists into main's sequence numbering by #EXT-X-TWITCH-LIVE-SEQUENCE
+// (midrolls, held sessions, small offsets) or #EXT-X-PROGRAM-DATE-TIME (cold pre-rolls where main has no live
+// segments yet), trimming negative/sub-floor leading segments so MEDIA-SEQUENCE stays >= max(0, LastServedMediaSeq)
+// and monotonic across consecutive polls. Runs the shipped helpers in all four vaft files and checks byte-identity.
 function testingLiveSequenceRenumber() {
-    console.log('--- testing: renumbering by Twitch\'s live sequence, log only ---');
-    const TESTING = ['vaft/vaft_testing.user.js', 'vaft/vaft-testing-ublock-origin.js'];
-    const T0 = Date.parse('2026-11-26T21:16:20.000Z');
+    console.log('--- backup playlist renumbering (live-sequence + PDT + monotonic trim) ---');
+    const T0 = Date.parse('2026-12-19T06:38:48.881Z');
     const at = (k) => '#EXT-X-PROGRAM-DATE-TIME:' + new Date(T0 + k * 2000).toISOString();
-    // A page opened during a pre-roll: main numbered from 0 (here 28), live sequence 6845 on its first segment.
-    const main = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:28', '#EXT-X-TWITCH-LIVE-SEQUENCE:6845',
+    // Cold pre-roll main (ms=0, 3 ad segments at T0+10s..T0+14s, no TWITCH-LIVE-SEQUENCE).
+    const coldPrerollMain = ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:5', '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-TWITCH-ELAPSED-SECS:2433.916', '#EXT-X-START:TIME-OFFSET=0.000',
+        '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="' + new Date(T0 + 10000).toISOString() + '",DURATION=30.232',
+        at(5), '#EXTINF:2.000,Amazon|1', 'https://x/ad0.ts',
+        at(6), '#EXTINF:2.000,Amazon|1', 'https://x/ad1.ts',
+        at(7), '#EXTINF:2.000,Amazon|1', 'https://x/ad2.ts'].join('\n');
+    // Clean signed-out backup on a live channel (ms=1368, 15 live segments at T0..T0+28s -> #1375 matches main #2 at T0+14s).
+    const mkLiveBackup = (startSeq, count, tStartIdx, extraHeader) => ['#EXTM3U', '#EXT-X-VERSION:3', '#EXT-X-TARGETDURATION:6',
+        '#EXT-X-MEDIA-SEQUENCE:' + startSeq, '#EXT-X-TWITCH-LIVE-SEQUENCE:' + startSeq,
+        '#EXT-X-TWITCH-ELAPSED-SECS:' + (2734.65 + (startSeq - 1368) * 2).toFixed(3),
+        ...(extraHeader || []),
+        ...Array.from({ length: count }, (_, i) => [at(tStartIdx + i), '#EXTINF:2.000,live', 'https://x/seg' + (startSeq + i) + '.ts']).flat(),
+        '#EXT-X-TWITCH-PREFETCH:https://x/seg' + (startSeq + count) + '.ts'].join('\n');
+    // Midroll main (opened on an earlier pre-roll -> ms=28, live seq=6845 -> MainLiveSeqDiff = -6817).
+    const midrollMain = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:28', '#EXT-X-TWITCH-LIVE-SEQUENCE:6845',
         at(0), '#EXTINF:2.000,live', 'm1.ts', at(1), '#EXTINF:2.000,live', 'm2.ts', at(2), '#EXTINF:2.000,live', 'm3.ts'].join('\n');
-    // A fresh clean session at the same moment, numbered like the stream in progress.
-    const backup = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:6845', '#EXT-X-TWITCH-LIVE-SEQUENCE:6845',
+    const midrollBackup = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:6845', '#EXT-X-TWITCH-LIVE-SEQUENCE:6845',
         at(0), '#EXTINF:2.000,live', 'b1.ts', at(1), '#EXTINF:2.000,live', 'b2.ts', at(2), '#EXTINF:2.000,live', 'b3.ts'].join('\n');
-    // A session still in its own pre-roll: no live segment yet.
-    const preroll = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:0', at(0), '#EXTINF:2.000,Amazon|1', 'a1.ts', at(1), '#EXTINF:2.000,Amazon|1', 'a2.ts'].join('\n');
-    // The same session once its ad is over: the live sequence comes back in the body after the ad block.
-    const afterAd = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:0', at(-2), '#EXTINF:2.000,Amazon|1', 'a1.ts', at(-1), '#EXTINF:2.000,Amazon|1', 'a2.ts',
+    // Held backup whose own shorter ad just ended (ms=0, 2 ad segs + live seq 6846 in body).
+    const afterAd = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:0', '#EXT-X-TWITCH-ELAPSED-SECS:100.000',
+        '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",START-DATE="' + new Date(T0 - 4000).toISOString() + '",DURATION=4.000',
+        '#EXT-X-DATERANGE:ID="source-1",CLASS="twitch-stream-source",START-DATE="' + new Date(T0 - 4000).toISOString() + '",STREAM-SOURCE="Amazon|1"',
+        at(-2), '#EXTINF:2.000,Amazon|1', 'a1.ts', at(-1), '#EXTINF:2.000,Amazon|1', 'a2.ts',
+        '#EXT-X-DATERANGE:ID="source-2",CLASS="twitch-stream-source",START-DATE="' + new Date(T0 + 2000).toISOString() + '",STREAM-SOURCE="live"',
         '#EXT-X-DISCONTINUITY', '#EXT-X-TWITCH-LIVE-SEQUENCE:6846', at(1), '#EXTINF:2.000,live', 'c1.ts', at(2), '#EXTINF:2.000,live', 'c2.ts'].join('\n');
-    const helpers = [];
-    for (const file of TESTING) {
-        check(file + ': renumbering maps a backup into main\'s numbering by the live sequence, or says nothing', () => {
-            const src = extractFunction(file, 'describeLiveSequenceRenumber');
-            helpers.push(src);
-            const f = new Function(src + '\nreturn describeLiveSequenceRenumber;')();
-            assert.strictEqual(f(main, backup), 'renumbered by Twitch\'s live sequence, its newest segment #6847 would be #30 against main\'s #30 (in line; by their timestamps the backup\'s newest segment is level with main\'s)');
-            assert.strictEqual(f(main, afterAd), 'renumbered by Twitch\'s live sequence, its newest segment #3 would be #30 against main\'s #30 (in line; by their timestamps the backup\'s newest segment is level with main\'s)');
-            assert.strictEqual(f(main, preroll), '', 'no live segment, so nothing to say');
-            assert.strictEqual(f('#EXTM3U\n#EXTINF:2.000,live\nx.ts', backup), '', 'no MEDIA-SEQUENCE');
-            assert.strictEqual(f(null, backup), '', 'never throws');
-            // One segment behind and 2s earlier.
-            const behind = backup.replace('#EXT-X-MEDIA-SEQUENCE:6845\n#EXT-X-TWITCH-LIVE-SEQUENCE:6845', '#EXT-X-MEDIA-SEQUENCE:6844\n#EXT-X-TWITCH-LIVE-SEQUENCE:6844')
-                .split(at(0)).join('X0').split(at(1)).join(at(0)).split(at(2)).join(at(1)).split('X0').join(at(-1));
-            assert.ok(f(main, behind).includes('would be #29 against main\'s #30 (1 behind; by their timestamps the backup\'s newest segment is 2.0s before main\'s)'), f(main, behind));
-            // On real playlists: a playlist against itself is in line.
+    const diffHelpers = [], renumHelpers = [];
+    const load = (file) => new Function(extractFunction(file, 'getPlaylistLiveSeqDiff') + '\n' + extractFunction(file, 'renumberBackupPlaylist')
+        + '\nreturn { getPlaylistLiveSeqDiff, renumberBackupPlaylist };')();
+    for (const file of VAFT) {
+        diffHelpers.push(extractFunction(file, 'getPlaylistLiveSeqDiff'));
+        renumHelpers.push(extractFunction(file, 'renumberBackupPlaylist'));
+        check(file + ': getPlaylistLiveSeqDiff reads live sequence diff in header and post-ad body', () => {
+            const { getPlaylistLiveSeqDiff } = load(file);
+            assert.strictEqual(getPlaylistLiveSeqDiff(midrollMain), 28 - 6845);
+            assert.strictEqual(getPlaylistLiveSeqDiff(midrollBackup), 0);
+            assert.strictEqual(getPlaylistLiveSeqDiff(afterAd), 2 - 6846);
+            assert.strictEqual(getPlaylistLiveSeqDiff(coldPrerollMain), null);
+            assert.strictEqual(getPlaylistLiveSeqDiff(null), null);
+        });
+        check(file + ': cold preroll PDT alignment trims negative leading segments, updates ELAPSED-SECS/LIVE-SEQUENCE, and stays monotonic across polls', () => {
+            const { renumberBackupPlaylist } = load(file);
+            const si = { MainLiveSeqDiff: null, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: -1 };
+            // Poll 0: backup #1368..#1382 (T0..T0+28s). Main #2 is at T0+14s = backup #1375 -> offset = 2 - 1375 = -1373.
+            // Segments #1368..#1372 map to -5..-1 (dropped = 5), leaving #1373..#1382 as #0..#9 at MEDIA-SEQUENCE:0.
+            const p0 = renumberBackupPlaylist(coldPrerollMain, mkLiveBackup(1368, 15, 0), si, 'site', 'session-1');
+            assert.ok(p0);
+            assert.strictEqual(p0.method, 'pdt');
+            assert.strictEqual(p0.offset, -1373);
+            assert.strictEqual(p0.dropped, 5);
+            assert.strictEqual(p0.fromSeq, 1368);
+            assert.strictEqual(p0.toSeq, 0);
+            assert.ok(p0.text.includes('#EXT-X-MEDIA-SEQUENCE:0'));
+            assert.ok(p0.text.includes('#EXT-X-TWITCH-LIVE-SEQUENCE:1373'), p0.text);
+            assert.ok(p0.text.includes('#EXT-X-TWITCH-ELAPSED-SECS:2744.65'), p0.text);
+            assert.ok(!p0.text.includes('seg1372.ts') && p0.text.includes('seg1373.ts') && p0.text.includes('seg1382.ts'));
+            assert.strictEqual(si.BreakLiveSeqDiff, -1373, 'BreakLiveSeqDiff locked for mid-break switches');
+            si.LastServedMediaSeq = p0.toSeq;
+            // Polls 1..6: raw advances 1369..1374 -> served MEDIA-SEQUENCE stays 0,0,0,0,0,1; seg1373 stays #0 until it slides out!
+            const seqs = [];
+            for (let k = 1; k <= 6; k++) {
+                const pk = renumberBackupPlaylist(coldPrerollMain, mkLiveBackup(1368 + k, 15, k), si, 'site', 'session-1');
+                assert.ok(pk);
+                assert.strictEqual(pk.offset, -1373, 'locked offset must never jitter on poll ' + k);
+                seqs.push(pk.toSeq);
+                if (k <= 5) { assert.ok(pk.text.includes('seg1373.ts'), 'seg1373 still at #0 on poll ' + k); }
+                si.LastServedMediaSeq = Math.max(si.LastServedMediaSeq, pk.toSeq);
+            }
+            assert.deepStrictEqual(seqs, [0, 0, 0, 0, 0, 1], 'strictly non-decreasing MEDIA-SEQUENCE');
+            // Mid-break switch from site to popout (new session) uses BreakLiveSeqDiff (-1373) -> exact lock!
+            const sw = renumberBackupPlaylist(coldPrerollMain, mkLiveBackup(1373, 15, 5), si, 'popout', 'session-popout');
+            assert.ok(sw);
+            assert.strictEqual(sw.method, 'live');
+            assert.strictEqual(sw.offset, -1373);
+            assert.strictEqual(sw.toSeq, 1, 'trimmed 1 segment to honor LastServedMediaSeq=1');
+            assert.strictEqual(sw.dropped, 1);
+            assert.ok(!sw.text.includes('seg1373.ts') && sw.text.includes('seg1374.ts'));
+        });
+        check(file + ': cold preroll initial floor keeps at least 3 segments when main only has #0', () => {
+            const { renumberBackupPlaylist } = load(file);
+            const tinyMain = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:0', at(14), '#EXTINF:2.000,Amazon|1', 'ad0.ts'].join('\n');
+            const si = { MainLiveSeqDiff: null, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: -1 };
+            const r = renumberBackupPlaylist(tinyMain, mkLiveBackup(1368, 15, 0), si, 'site', 's1');
+            assert.ok(r);
+            assert.strictEqual(r.toSeq, 0);
+            assert.strictEqual((r.text.match(/^#EXTINF:/gm) || []).length, 3, 'keeps 3 segments instead of 1');
+            assert.strictEqual(si.BreakLiveSeqDiff, r.offset, 'BreakLiveSeqDiff derived from clamped offset');
+        });
+        check(file + ': midroll live-sequence alignment + small-offset D1 alignment + held ad-ended backup + #EXT-X-MAP preservation', () => {
+            const { renumberBackupPlaylist } = load(file);
+            // Midroll: main at 28 (live 6845, diff=-6817) vs backup at 6845 -> renumbered to 28 with 0 dropped.
+            const si = { MainLiveSeqDiff: 28 - 6845, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: 28 };
+            const r1 = renumberBackupPlaylist(midrollMain, midrollBackup, si, 'site', 'm1');
+            assert.ok(r1 && r1.method === 'live' && r1.offset === -6817 && r1.toSeq === 28 && r1.dropped === 0);
+            assert.ok(r1.text.includes('#EXT-X-MEDIA-SEQUENCE:28'));
+            // D1 small offset: backup is 2 behind main (45 vs 47 for same live seq 100) -> shifted +2 to eliminate 4s hole.
+            const m47 = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:47', '#EXT-X-TWITCH-LIVE-SEQUENCE:100', at(0), '#EXTINF:2.000,live', 'm.ts'].join('\n');
+            const b45 = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:45', '#EXT-X-TWITCH-LIVE-SEQUENCE:100', at(0), '#EXTINF:2.000,live', 'b.ts'].join('\n');
+            const siD1 = { MainLiveSeqDiff: -53, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: 47 };
+            const rD1 = renumberBackupPlaylist(m47, b45, siD1, 'autoplay', 'ap1');
+            assert.ok(rD1 && rD1.offset === 2 && rD1.toSeq === 47 && rD1.dropped === 0);
+            // Held ad-ended backup (ms=0, 2 ad segs + live 6846 at #2): LastServedMediaSeq=29 trims both ad segs and strips stale ad header!
+            const siHeld = { MainLiveSeqDiff: 28 - 6845, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: 29 };
+            const rHeld = renumberBackupPlaylist(midrollMain, afterAd, siHeld, 'embed', 'e1');
+            assert.ok(rHeld && rHeld.method === 'live' && rHeld.offset === 27 && rHeld.dropped === 2 && rHeld.toSeq === 29);
+            assert.ok(!rHeld.text.includes('a1.ts') && !rHeld.text.includes('a2.ts') && rHeld.text.includes('c1.ts'));
+            assert.ok(!rHeld.text.includes('twitch-stitched-ad') && rHeld.text.includes('STREAM-SOURCE="live"'), 'stale ad header stripped, live marker kept');
+            // #EXT-X-MAP inside trimmed range is carried forward before the first kept segment.
+            const withMap = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:1368', '#EXT-X-TWITCH-LIVE-SEQUENCE:1368',
+                '#EXT-X-MAP:URI="https://x/init.mp4"', at(0), '#EXTINF:2.000,live', 's0.ts',
+                at(5), '#EXTINF:2.000,live', 's1.ts', at(6), '#EXTINF:2.000,live', 's2.ts', at(7), '#EXTINF:2.000,live', 's3.ts'].join('\n');
+            const siMap = { MainLiveSeqDiff: null, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: -1 };
+            const rMap = renumberBackupPlaylist(coldPrerollMain, withMap, siMap, 'site', 'map1');
+            assert.ok(rMap && rMap.text.includes('#EXT-X-MAP:URI="https://x/init.mp4"'), 'EXT-X-MAP preserved across trim');
+            // Session change (fresh token) invalidates cached offset; dryRun does not mutate BackupSeqOffsets.
+            const siDry = { MainLiveSeqDiff: -6817, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: 28 };
+            assert.ok(renumberBackupPlaylist(midrollMain, midrollBackup, siDry, 'site', 's1', true));
+            assert.strictEqual(siDry.BackupSeqOffsets.size, 0, 'dryRun must not lock offset');
+            // Empty after trim (all backup segments older than LastServedMediaSeq) returns null.
+            const siHigh = { MainLiveSeqDiff: 28 - 6845, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: 50 };
+            assert.strictEqual(renumberBackupPlaylist(midrollMain, midrollBackup, siHigh, 'site', 's2'), null);
+            // Neither live-seq nor PDT returns null; bogus future PDT (>60s ahead) returns null.
+            assert.strictEqual(renumberBackupPlaylist('#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:10\n#EXTINF:2.000,live\na.ts',
+                '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:500\n#EXTINF:2.000,live\nb.ts', siDry, 'site', 's3'), null);
+            const futureBackup = ['#EXTM3U', '#EXT-X-MEDIA-SEQUENCE:500', at(50), '#EXTINF:2.000,live', 'f.ts'].join('\n');
+            assert.strictEqual(renumberBackupPlaylist(coldPrerollMain, futureBackup, { MainLiveSeqDiff: null, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: -1 }, 'site', 's4'), null);
+            // Real fixture self-alignment: offset === 0, unchanged text.
             const fs = require('fs'), path = require('path');
             const fx = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures', 'midroll-warn-2026-12-03.json'), 'utf8'));
             const polls = fx.mediaPolls.map((p) => typeof p === 'string' ? p : (p.raw || p.text || '')).filter((p) => p.includes('#EXT-X-TWITCH-LIVE-SEQUENCE'));
             assert.ok(polls.length > 10);
-            for (const p of polls) { const r = f(p, p); assert.ok(r === '' || r.includes('(in line; by their timestamps the backup\'s newest segment is level with main\'s)'), r); }
-        });
-        check(file + ': the log runs once per type per break, only when the numbering check would refuse, and changes nothing', () => {
-            const proc = extractFunction(file, 'processM3U8');
-            const start = proc.indexOf('            // Testing (715.0.105, log-only)');
-            const end = proc.indexOf('            if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {', start);
-            assert.ok(start > 0 && end > start, 'log block not found just before the numbering check');
-            const block = proc.slice(start, end);
-            const f = new Function(extractFunction(file, 'describeLiveSequenceRenumber') + '\nreturn describeLiveSequenceRenumber;')();
-            const run = (si, mainText, backupText, type) => {
-                const logs = [];
-                const out = new Function('streamInfo', 'textStr', 'backupM3u8', 'backupPlayerType', 'isEnhanced', 'IsAdStrippingEnabled', 'console', 'describeLiveSequenceRenumber',
-                    block + '\nreturn backupM3u8;')(si, mainText, backupText, type, false, true, { log: (m) => logs.push(String(m)) }, f);
-                assert.strictEqual(out, backupText, 'the backup changed');
-                return logs;
-            };
-            const si = { IsShowingAd: true, BreakCommitNotes: new Set() };
-            const l1 = run(si, main, backup, 'site');
-            assert.strictEqual(l1.length, 1);
-            assert.ok(l1[0].startsWith('[AD DEBUG] Numbering check: the site backup (#6845-6847, main #28-30) renumbered by Twitch\'s live sequence') && l1[0].endsWith(' — log only, served as before'), l1[0]);
-            assert.strictEqual(run(si, main, backup, 'site').length, 0, 'once per type per break');
-            assert.strictEqual(run(si, main, preroll.replace('MEDIA-SEQUENCE:0', 'MEDIA-SEQUENCE:7000'), 'embed').length, 1, 'a type that cannot be renumbered yet is reported');
-            assert.strictEqual(run(si, main, preroll.replace('MEDIA-SEQUENCE:0', 'MEDIA-SEQUENCE:7000'), 'embed').length, 0, 'and only once');
-            assert.strictEqual(run(si, main, afterAd.replace('MEDIA-SEQUENCE:0', 'MEDIA-SEQUENCE:7000'), 'embed').length, 1, 'then once more when it can be renumbered');
-            assert.strictEqual(run({ IsShowingAd: true, BreakCommitNotes: new Set() }, main, main, 'site').length, 0, 'numbered in line: nothing');
-            assert.strictEqual(run({ IsShowingAd: false, BreakCommitNotes: new Set() }, main, backup, 'site').length, 0, 'outside a break: nothing');
+            for (const p of polls.slice(0, 15)) {
+                const selfR = renumberBackupPlaylist(p, p, { MainLiveSeqDiff: null, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: -1 }, 'site', 'fx');
+                assert.ok(selfR && selfR.offset === 0 && selfR.dropped === 0 && selfR.text === p);
+            }
         });
     }
-    check('testing: describeLiveSequenceRenumber is identical in both testing files', () => {
-        assert.strictEqual(helpers.length, 2);
-        assert.strictEqual(helpers[0], helpers[1]);
+    check('all four vaft files: getPlaylistLiveSeqDiff and renumberBackupPlaylist are byte-identical and serialized', () => {
+        assert.strictEqual(diffHelpers.length, 4);
+        assert.strictEqual(renumHelpers.length, 4);
+        for (let i = 1; i < 4; i++) {
+            assert.strictEqual(diffHelpers[i], diffHelpers[0], VAFT[i] + ' getPlaylistLiveSeqDiff');
+            assert.strictEqual(renumHelpers[i], renumHelpers[0], VAFT[i] + ' renumberBackupPlaylist');
+        }
+        for (const f of VAFT) {
+            const src = read(f);
+            assert.ok(src.includes('${getPlaylistLiveSeqDiff.toString()}'), f + ' blob missing getPlaylistLiveSeqDiff');
+            assert.ok(src.includes('${renumberBackupPlaylist.toString()}'), f + ' blob missing renumberBackupPlaylist');
+        }
     });
 }
 
 function testingHoldMain() {
-    console.log('--- hold main when the backup is numbered far behind it ---');
+    console.log('--- hold main / renumbering / D2 / D5 at backup commit ---');
     const TESTING = VAFT;
     const shippedBlocks = [];
     const braceBlock = (src, startText) => {
@@ -7337,7 +7425,10 @@ function testingHoldMain() {
         }
         throw new Error('unbalanced: ' + startText.slice(0, 60));
     };
-    const media = (seq, ads, edgeMs) => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n' + (ads ? '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n' : '')
+    const media = (seq, ads, edgeMs, liveSeq, adDur) => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n'
+        + (Number.isFinite(liveSeq) ? '#EXT-X-TWITCH-LIVE-SEQUENCE:' + liveSeq + '\n' : '')
+        + (ads ? '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"'
+            + (edgeMs && adDur ? ',START-DATE="' + new Date(edgeMs).toISOString() + '",DURATION=' + adDur.toFixed(3) : '') + '\n' : '')
         + (edgeMs ? '#EXT-X-PROGRAM-DATE-TIME:' + new Date(edgeMs).toISOString() + '\n' : '')
         + '#EXTINF:2.000,' + (ads ? 'DCM|1' : 'live') + '\nhttps://x/s' + seq + '.ts\n';
     const EDGE = Date.parse('2026-12-09T03:00:00.000Z');
@@ -7345,23 +7436,26 @@ function testingHoldMain() {
         const src = (() => { try { return extractFunction(file, 'processM3U8'); } catch (e) { return e; } })();
         const decide = (opts) => {
             if (src instanceof Error) { throw src; }
-            const o = Object.assign({ main: 213, backup: 5, enhanced: false, stripping: true, showing: true, type: 'embed' }, opts);
-            // The check and the line after it, both as shipped: that line is what clears the hold on any commit.
+            const o = Object.assign({ main: 213, backup: 5, enhanced: false, stripping: true, showing: true, type: 'embed', hasAds: false }, opts);
             const head = braceBlock(src, 'if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {');
             const after = src.slice(src.indexOf(head) + head.length).split('\n')[1];
             if (!shippedBlocks.some((b) => b[0] === file)) { shippedBlocks.push([file, head + '\n' + after]); }
             const block = head + '\n' + (after.includes('MainHeldForAdsAt') ? after : '');
             const logs = [];
             const si = Object.assign({ IsShowingAd: o.showing, BreakCommitNotes: new Set(), AllBackupsAdLadenAt: 777, MainHeldForAdsAt: 0, AdBreakStartedAt: Date.now() - 20000,
-                ActiveBackupPlayerType: 'autoplay', LastServedBackupM3u8: '#EXTM3U old' }, o.si || {});
-            // getPlaylistEdgeMs as shipped (68.5.127's edge rule calls it; it is worker-serialized already).
-            const r = new Function('streamInfo', 'textStr', 'isEnhanced', 'IsAdStrippingEnabled', 'console', 'state',
-                extractFunction(file, 'getPlaylistEdgeMs') + '\nlet backupM3u8 = state.b, backupPlayerType = state.t, backupCommitHasAds = true;\n' + block + '\nreturn { backupM3u8, backupPlayerType, backupCommitHasAds };')(
-                si, media(o.main, true, o.mainEdge), o.enhanced, o.stripping, { log: (m) => logs.push(String(m)) },
-                { b: o.backup === null ? null : media(o.backup, true, o.backupEdge), t: o.type });
+                ActiveBackupPlayerType: 'autoplay', LastServedBackupM3u8: '#EXTM3U old', BackupEncodingsM3U8Cache: {},
+                MainLiveSeqDiff: null, BreakLiveSeqDiff: null, BackupSeqOffsets: new Map(), LastServedMediaSeq: -1,
+                AdPodEndAt: 0, AdDeclaredEndAt: 0 }, o.si || {});
+            const helpers = ['getPlaylistEdgeMs', 'getDeclaredAdWindow', 'getPlaylistLiveSeqDiff', 'renumberBackupPlaylist'].map((n) => extractFunction(file, n)).join('\n');
+            const mainText = o.mainText || media(o.main, true, o.mainEdge, o.mainLive);
+            const backupText = o.backupText !== undefined ? o.backupText : (o.backup === null ? null : media(o.backup, o.hasAds, o.backupEdge, o.backupLive, o.backupAdDur));
+            const r = new Function('streamInfo', 'textStr', 'isEnhanced', 'IsAdStrippingEnabled', 'console', 'state', 'heldServedMaster',
+                helpers + '\nlet backupM3u8 = state.b, backupPlayerType = state.t, backupCommitHasAds = state.hasAds;\n' + block + '\nreturn { backupM3u8, backupPlayerType, backupCommitHasAds };')(
+                si, mainText, o.enhanced, o.stripping, { log: (m) => logs.push(String(m)) },
+                { b: backupText, t: o.type, hasAds: !!o.hasAds }, '');
             return Object.assign(r, { si, logs });
         };
-        check(file + ': a backup numbered far behind main is not served; main is held and the hold ended', () => {
+        check(file + ': an unalignable backup numbered far behind main is not served; main is held and the hold ended', () => {
             const r = decide({});
             assert.strictEqual(r.backupM3u8, null);
             assert.strictEqual(r.backupPlayerType, null);
@@ -7384,48 +7478,63 @@ function testingHoldMain() {
                 assert.strictEqual(r.si.MainHeldForAdsAt, 0, 'hold not cleared at ' + backup);
                 assert.strictEqual(r.si.AllBackupsAdLadenAt, 777);
             }
-            assert.ok(decide({ backup: 202 }).backupM3u8 === null, '11 behind should hold main');
+            assert.ok(decide({ backup: 202 }).backupM3u8 === null, '11 behind with no PDT/live-seq should hold main');
         });
         check(file + ': a page-open pre-roll (main numbered from 0 too) is unaffected', () => assert.ok(decide({ main: 0, backup: 0 }).backupM3u8));
-        // 68.5.130: numbered far ahead is held out too (a main session opened during a pre-roll, numbered from 0, against
-        // signed-out backups numbered like a stream in progress).
-        check(file + ': a backup numbered more than 10 ahead of main is not served', () => {
-            const r = decide({ main: 126, backup: 3766 });
-            assert.strictEqual(r.backupM3u8, null);
-            assert.ok(r.si.MainHeldForAdsAt > 0);
-            assert.ok(/the embed backup is numbered far ahead of main \(its newest segment #3767, main's #127\), and a player switched to it and back would wait for segments it already has \(20\.0s into the break\)$/.test(r.logs[0]), r.logs[0]);
-            assert.strictEqual(decide({ main: 0, backup: 3640 }).backupM3u8, null, 'the page-open pre-roll from a live-numbered backup');
-            assert.strictEqual(decide({ backup: 224 }).backupM3u8, null, '11 ahead');
+        // 68.5.145 / 715.0.106: numberedAhead and numberedBehind WITH live-sequence or PDT are now RENUMBERED and SERVED!
+        check(file + ': clean numberedAhead (cold preroll) and numberedBehind backups with PDT or live-seq are renumbered and served', () => {
+            const cold = decide({ main: 0, backup: 1205, mainEdge: EDGE, backupEdge: EDGE, type: 'site' });
+            assert.ok(cold.backupM3u8, 'cold preroll clean site backup must be served');
+            assert.strictEqual(cold.si.MainHeldForAdsAt, 0);
+            assert.ok(cold.backupM3u8.includes('#EXT-X-MEDIA-SEQUENCE:0'), cold.backupM3u8);
+            assert.ok(cold.logs.some((l) => /Renumbered site backup into main's numbering \(pdt, offset -1205, MEDIA-SEQUENCE 1205 -> 0\)/.test(l)), cold.logs.join(' | '));
+            const mid = decide({ main: 126, backup: 3766, mainEdge: EDGE, backupEdge: EDGE, mainLive: 3766, backupLive: 3766, type: 'site', si: { MainLiveSeqDiff: 126 - 3766 } });
+            assert.ok(mid.backupM3u8 && mid.backupM3u8.includes('#EXT-X-MEDIA-SEQUENCE:126'));
+            assert.strictEqual(mid.si.MainHeldForAdsAt, 0);
+            // Without PDT or live-seq, >10 ahead is still safely refused.
+            const unalign = decide({ main: 126, backup: 3766 });
+            assert.strictEqual(unalign.backupM3u8, null);
+            assert.ok(unalign.si.MainHeldForAdsAt > 0);
+            assert.ok(/numbered far ahead of main \(its newest segment #3767, main's #127\)/.test(unalign.logs[0]), unalign.logs[0]);
+            assert.strictEqual(decide({ backup: 224 }).backupM3u8, null, '11 ahead with no PDT/live-seq');
         });
         check(file + ': ahead is measured on the newest segment: a normal backup in a long break is not refused', () => {
-            // Main's MEDIA-SEQUENCE stands still through the ad while its window grows; the backup's moves on.
             if (src instanceof Error) { throw src; }
-            const head = braceBlock(src, 'if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {');
             const many = (seq, n) => '#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:' + seq + '\n' + Array.from({ length: n }, (_, i) => '#EXTINF:2.000,live\nhttps://x/' + (seq + i) + '.ts\n').join('');
-            const r = new Function('streamInfo', 'textStr', 'isEnhanced', 'IsAdStrippingEnabled', 'console', 'state',
-                extractFunction(file, 'getPlaylistEdgeMs') + '\nlet backupM3u8 = state.b, backupPlayerType = state.t, backupCommitHasAds = true;\n' + head + '\nreturn backupM3u8;')(
-                { IsShowingAd: true, BreakCommitNotes: new Set(), AllBackupsAdLadenAt: 0, MainHeldForAdsAt: 0 }, many(15303, 31), false, true, { log: () => {} }, { b: many(15320, 14), t: 'site' });
-            assert.ok(r, 'main frozen at 15303 with 31 segments (newest #15333), backup at 15320-15333: served');
+            const r = decide({ mainText: many(15303, 31), backupText: many(15320, 14), type: 'site' });
+            assert.ok(r.backupM3u8, 'main frozen at 15303 with 31 segments (newest #15333), backup at 15320-15333: served');
         });
-        // 68.5.127: the same rule on Twitch's clock. A backup sharing main's numbering but dated more than 20s
-        // behind it is not served either (a 63.6s forward jump at the release on 2026-12-09).
-        check(file + ': a backup dated more than 20s behind main is not served, whatever its numbering', () => {
+        // 68.5.127: stale backup (>20s behind by PDT) is STILL refused before renumbering!
+        check(file + ': a backup dated more than 20s behind main is still not served, whatever its numbering', () => {
             const r = decide({ backup: 213, mainEdge: EDGE, backupEdge: EDGE - 60000 });
             assert.strictEqual(r.backupM3u8, null);
             assert.ok(r.si.MainHeldForAdsAt > 0);
             assert.strictEqual(r.si.AllBackupsAdLadenAt, 0);
             assert.ok(/the embed backup runs 60\.0s behind main \(newest segment dated that much earlier\), and the player would skip that much of the stream when main returns \(20\.0s into the break\)$/.test(r.logs[0]), r.logs[0]);
             assert.strictEqual(decide({ backup: 213, mainEdge: EDGE, backupEdge: EDGE - 20001 }).backupM3u8, null, 'just over 20s');
+            // Even if also numbered behind, edgeBehind fires first (once).
+            const both = decide({ mainEdge: EDGE, backupEdge: EDGE - 60000 });
+            assert.strictEqual(both.backupM3u8, null);
+            assert.strictEqual(both.logs.length, 1);
+            assert.ok(/runs 60\.0s behind main/.test(both.logs[0]), both.logs[0]);
         });
-        check(file + ': within 20s, ahead of main, or with no dates: served as before', () => {
+        check(file + ': within 20s, ahead of main, or with no dates: served', () => {
             for (const [m, b] of [[EDGE, EDGE - 20000], [EDGE, EDGE - 6000], [EDGE, EDGE + 30000], [0, EDGE - 60000], [EDGE, 0], [0, 0]]) {
                 assert.ok(decide({ backup: 213, mainEdge: m, backupEdge: b }).backupM3u8, 'main ' + m + ' backup ' + b);
             }
         });
-        check(file + ': numbered far behind AND dated behind: the numbering line, once', () => {
-            const r = decide({ mainEdge: EDGE, backupEdge: EDGE - 60000 });
-            assert.strictEqual(r.logs.length, 1);
-            assert.ok(/numbered from segment 5, main is at 213/.test(r.logs[0]), r.logs[0]);
+        // D2: when all backup types have ads, do not switch off main to an ad-laden backup whose ad does not end sooner!
+        check(file + ': D2 holds main instead of switching to an ad-laden backup whose ad ends with/after main\'s, keeping AllBackupsAdLadenAt', () => {
+            const later = decide({ main: 0, backup: 0, mainEdge: EDGE, backupEdge: EDGE + 4000, hasAds: true, backupAdDur: 15, type: 'autoplay',
+                si: { AdPodEndAt: EDGE + 15000, AdDeclaredEndAt: EDGE + 15000, AllBackupsAdLadenAt: 777 } });
+            assert.strictEqual(later.backupM3u8, null, 'autoplay ad ending 4s after main must not replace main');
+            assert.ok(later.si.MainHeldForAdsAt > 0);
+            assert.strictEqual(later.si.AllBackupsAdLadenAt, 777, 'AllBackupsAdLadenAt kept so early-reload skip says every backup had ads');
+            assert.ok(/has its own ad ending 4\.0s after main's, so keeping main at full quality instead of switching/.test(later.logs[0]), later.logs[0]);
+            // Ad ending meaningfully sooner (>2s before main) is still allowed.
+            const sooner = decide({ main: 0, backup: 0, mainEdge: EDGE, backupEdge: EDGE, hasAds: true, backupAdDur: 15, type: 'autoplay',
+                si: { AdPodEndAt: EDGE + 60000, AdDeclaredEndAt: EDGE + 60000, AllBackupsAdLadenAt: 777 } });
+            assert.ok(sooner.backupM3u8, '15s backup ad during 60s main ad ends 45s sooner and may be served');
         });
         check(file + ': HEVC/AV1, stripping off, or no ad break: unchanged', () => {
             assert.ok(decide({ enhanced: true }).backupM3u8);
@@ -7463,11 +7572,13 @@ function testingHoldMain() {
             assert.strictEqual(run(0), 3);
             assert.ok(at > src.indexOf('if (holdingLastResort) {') && at < src.indexOf('for (let playerTypeIndex = 0; !backupM3u8'), 'not between the hold and the loop');
         });
-        check(file + ': reloads stay off while main is held, and the "ads may leak" line is not printed for it', () => {
+        check(file + ': reloads stay off while main is held, D5 logs accurately, and ad-laden autoplay does not arm FastAutoplayFirstTry', () => {
             if (src instanceof Error) { throw src; }
             assert.ok(src.includes('const allBackupsAdLaden = streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0;'));
             assert.ok(src.includes('allBackupsAdLaden: streamInfo.AllBackupsAdLadenAt > 0 || streamInfo.MainHeldForAdsAt > 0'));
             assert.ok(src.includes("if (!(streamInfo.MainHeldForAdsAt > 0)) { console.log('[AD DEBUG] No ad-free backup stream found"));
+            assert.ok(src.includes('holding the main stream through the ad (no usable backup in step with it)'), 'D5 accurate early-reload skip text');
+            assert.ok(src.includes('if (FastAutoplayFirstTry && sourceTried >= 4 && !backupCommitHasAds) {'), 'ad-laden autoplay must not set LastBreakUsedEscapeHatch');
             const commitAt = src.indexOf('            if (backupM3u8 && streamInfo.IsShowingAd) {');
             assert.ok(src.indexOf('if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced && IsAdStrippingEnabled) {') < commitAt, 'the check is not before the commit');
             assert.ok(src.indexOf('const heldRecheck = streamInfo.HeldSessionRecheck;') < src.indexOf('if (backupM3u8 && streamInfo.IsShowingAd && !isEnhanced'), 'the check runs before the recheck');
@@ -7961,6 +8072,25 @@ async function heldSessionRecheck() {
             assert.ok(p1.fetched.includes('https://v/channel_home_live') && p2.fetched.includes('https://v/channel_home_live'), p2.fetched.join(' '));
         });
         check(file + ': nothing is rechecked outside the hold, on HEVC/AV1, or when the held backup is clean', () => assert.deepStrictEqual(ok(misc).none, [0, 0, 0]));
+        // D4: sessions whose declared ad ends within 4s of or after main's are skipped per poll without being deleted,
+        // so they re-enter if main's multi-ad pod grows.
+        const d4 = await scenario(async () => {
+            const si = base(['embed', 'site', 'popout'], { AdPodEndAt: T0 + 30000, AdDeclaredEndAt: T0 + 30000 });
+            si.HeldSessionRecheck.sessions.get('site').adEnd = T0 + 32000;// 2s after main -> skipped
+            si.HeldSessionRecheck.sessions.get('popout').adEnd = T0 + 27000;// only 3s before main -> skipped
+            const r1 = await run(si, { 'https://v/site': AD(0, false), 'https://v/popout': AD(0, false) });
+            const keptAfterSkip = si.HeldSessionRecheck.sessions.has('site') && si.HeldSessionRecheck.sessions.has('popout');
+            // Main's pod grows to 180s -> both re-enter without needing a new token!
+            si.AdPodEndAt = T0 + 180000;
+            const r2 = await run(si, { 'https://v/site': AD(0, false), 'https://v/popout': AD(0, false) });
+            return { r1, keptAfterSkip, r2 };
+        });
+        check(file + ': D4 skips hopeless held sessions per poll without deleting them, and re-includes them when main\'s pod grows', () => {
+            const r = ok(d4);
+            assert.deepStrictEqual(r.r1.fetched, [], 'sessions ending within 4s of or after main skipped');
+            assert.strictEqual(r.keptAfterSkip, true, 'skipped sessions must not be deleted');
+            assert.deepStrictEqual(r.r2.fetched.sort(), ['https://v/popout', 'https://v/site'], 're-entered once main pod grew');
+        });
         // The recording side, on the shipped getDeclaredAdWindow.
         const recordOn = (si, playerType, opts) => {
             const o = Object.assign({ real: playerType, ads: true, enhanced: false, text: AD(0, false) }, opts || {});
@@ -10660,9 +10790,9 @@ function stallFixMinDuration() {
 // re-searches once main is held). processM3U8 has no harness, so the decision is sliced out as shipped.
 function behindBackupSkipped() {
     const START = '                                    const backupHasAds = hasAdTags(m3u8Text)';
-    const END = "                                        console.log('[AD DEBUG] Backup stream (' + playerType + ') has no ad but runs '";
+    const END = "                                        console.log('[AD DEBUG] Backup stream (' + playerType + ') has no ad but '";
     for (const file of VAFT) {
-        check(file + ': a clean backup dated more than 20s behind main is skipped in the search loop; within 20s it is used', () => {
+        check(file + ': a clean backup dated more than 20s behind main or unalignable is skipped in the search loop; alignable/within 20s is used', () => {
             const src = read(file);
             const a = src.indexOf(START);
             const e = src.indexOf(END, a);
@@ -10672,15 +10802,17 @@ function behindBackupSkipped() {
             assert.ok(src.includes('if ((backupUsable && (SimulatedAdsDepth == 0 || playerTypeIndex >= SimulatedAdsDepth - 1)) || (!fallbackM3u8 && playerTypeIndex >= playerTypesToTry.length - 1)) {'),
                 'the commit condition must read backupUsable');
             const EDGE = Date.parse('2026-12-09T03:00:00.000Z');
-            const pl = (edge, ads) => '#EXTM3U\n' + (ads ? '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n' : '')
+            const pl = (edge, ads, seq) => '#EXTM3U\n' + (Number.isFinite(seq) ? '#EXT-X-MEDIA-SEQUENCE:' + seq + '\n' : '')
+                + (ads ? '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n' : '')
                 + (edge ? '#EXT-X-PROGRAM-DATE-TIME:' + new Date(edge).toISOString() + '\n' : '') + '#EXTINF:2.000,live\nhttps://x/a.ts\n';
+            const helpers = ['getPlaylistEdgeMs', 'getPlaylistLiveSeqDiff', 'renumberBackupPlaylist'].map((n) => extractFunction(file, n)).join('\n');
             const run = (o) => {
-                const logs = []; const si = { BreakCommitNotes: o.notes || new Set() };
-                const r = new Function('textStr', 'm3u8Text', 'isEnhanced', 'IsAdStrippingEnabled', 'EarlyAdRelease', 'streamInfo', 'playerType', 'console',
-                    extractFunction(file, 'getPlaylistEdgeMs')
+                const logs = []; const si = { BreakCommitNotes: o.notes || new Set(), BackupSeqOffsets: new Map(), LastServedMediaSeq: -1 };
+                const r = new Function('textStr', 'm3u8Text', 'isEnhanced', 'IsAdStrippingEnabled', 'EarlyAdRelease', 'streamInfo', 'playerType', 'encodingsM3u8', 'console',
+                    helpers
                     + "\nconst hasAdTags = (t) => t.includes('twitch-stitched-ad'); const getLiveMarkerAdOver = () => ({ over: false });\n"
                     + block + '\nreturn { backupUsable, backupHasAds };')(
-                    pl(o.main, true), pl(o.backup, o.ads), !!o.enhanced, o.stripping !== false, true, si, 'autoplay', { log: (m) => logs.push(String(m)) });
+                    pl(o.main, true, o.mainSeq), pl(o.backup, o.ads, o.backupSeq), !!o.enhanced, o.stripping !== false, true, si, 'autoplay', 'master', { log: (m) => logs.push(String(m)) });
                 return Object.assign(r, { logs, si });
             };
             const behind = run({ main: EDGE, backup: EDGE - 63600 });
@@ -10688,6 +10820,13 @@ function behindBackupSkipped() {
             assert.strictEqual(behind.backupHasAds, false, 'still counted as having no ad, so it is not recorded as ad-laden');
             assert.ok(/Backup stream \(autoplay\) has no ad but runs 63\.6s behind main — trying the next type$/.test(behind.logs[0]), behind.logs[0]);
             assert.strictEqual(run({ main: EDGE, backup: EDGE - 63600, notes: behind.si.BreakCommitNotes }).logs.length, 0, 'once per type per break');
+            // D5: clean backup >10 apart with no PDT/live-seq is skipped in the loop instead of aborting after 1 type.
+            const unalign = run({ main: 0, backup: 0, mainSeq: 0, backupSeq: 1205 });
+            assert.strictEqual(unalign.backupUsable, false);
+            assert.ok(/cannot be aligned with main's numbering — trying the next type$/.test(unalign.logs[0]), unalign.logs[0]);
+            // Cold preroll clean backup >10 apart WITH PDT IS alignable -> usable!
+            const alignable = run({ main: EDGE, backup: EDGE, mainSeq: 0, backupSeq: 1205 });
+            assert.strictEqual(alignable.backupUsable, true, 'cold preroll backup with PDT is alignable and usable');
             for (const [m, b] of [[EDGE, EDGE - 20000], [EDGE, EDGE - 3000], [EDGE, EDGE + 9000], [0, EDGE - 60000], [EDGE, 0]]) {
                 assert.strictEqual(run({ main: m, backup: b }).backupUsable, true, 'main ' + m + ' backup ' + b);
             }
@@ -10915,19 +11054,20 @@ function switchDiscontinuity() {
         }
         return out;
     };
-    for (const file of VAFT.filter((f) => /testing/.test(f))) {
+    for (const file of VAFT) {
         check(file + ': a switch is marked on the numbers the player can fetch next, and only there', () => {
             const src = read(file);
             const logs = [];
             const mark = new Function('console', extractFunction(file, 'markSourceSwitch') + '\nreturn markSourceSwitch;')({ log: (m) => logs.push(String(m)) });
-            const fresh = () => ({ ServedSource: 'main', LastServedSource: '', LastServedFullSeq: -1, LastServedSeq: -1, SwitchTagFrom: -1, SwitchTagTo: -1 });
+            const fresh = () => ({ ServedSource: 'main', LastServedSource: '', LastServedFullSeq: -1, LastServedSeq: -1, LastServedMediaSeq: -1, SwitchTagFrom: -1, SwitchTagTo: -1 });
             const si = fresh();
             const main = mk(100, 15, 2);
             assert.strictEqual(mark(si, main), main, 'the first playlist is untouched');
-            assert.deepStrictEqual([si.LastServedFullSeq, si.LastServedSeq], [114, 116]);
+            assert.deepStrictEqual([si.LastServedFullSeq, si.LastServedSeq, si.LastServedMediaSeq], [114, 116, 100]);
             si.ServedSource = 'embed';
             const b1 = mark(si, mk(105, 15, 2));
             assert.deepStrictEqual(tagged(b1), [115, 116, 117], 'last full + 1 through last prefetch hint + 1');
+            assert.strictEqual(si.LastServedMediaSeq, 105);
             assert.ok(b1.includes('#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME'), 'placed before the segment\'s own tags');
             assert.deepStrictEqual(logs, ['[AD DEBUG] Source switch main → embed: marking segment 115-117 with #EXT-X-DISCONTINUITY (this playlist starts at 105)']);
             assert.deepStrictEqual(tagged(mark(si, mk(106, 15, 2))), [115, 116, 117], 'kept on the next poll');
@@ -10938,10 +11078,13 @@ function switchDiscontinuity() {
             const past = mk(118, 15, 2);
             assert.strictEqual(mark(si, past), past);
             assert.deepStrictEqual([si.SwitchTagFrom, si.SwitchTagTo], [-1, -1], 'cleared once past');
-            // Back to main, whose own numbering is two behind; the backup's last poll listed 132 + hints 133, 134.
+            // LastServedMediaSeq is monotonic (does not go backwards if main is temporarily frozen at a lower seq).
+            mark(si, mk(110, 15, 2));
+            assert.strictEqual(si.LastServedMediaSeq, 118, 'LastServedMediaSeq must not decrease');
+            // Back to main, whose own numbering is two behind; the backup's last poll listed 124 + hints 125, 126.
             si.ServedSource = 'main';
-            assert.deepStrictEqual(tagged(mark(si, mk(118, 15, 2))), [133, 134], 'prefetch hints of the new source are marked too');
-            assert.ok(logs[1].includes('embed → main: marking segment 133-135'));
+            assert.deepStrictEqual(tagged(mark(si, mk(118, 15, 2))), [125, 126, 127], 'prefetch hints of the new source are marked too');
+            assert.ok(logs[1].includes('embed → main: marking segment 125-127'));
             // An old playlist with no prefetch hints marks one number.
             const s2 = fresh();
             mark(s2, mk(100, 15, 0));
@@ -10962,20 +11105,270 @@ function switchDiscontinuity() {
             assert.ok(src.includes('${markSourceSwitch.toString()}'));
             // A reload replaces the player: the processM3U8 block that notes it forgets the last source, so the new
             // player's first playlist is not marked as a switch.
-            const reloadBlock = src.slice(src.indexOf('        if (HasTriggeredPlayerReload) {'), src.indexOf('        if (HasTriggeredPlayerReload) {') + 400);
-            assert.ok(/streamInfo\.LastServedSource = '';[^\n]*\n\s+streamInfo\.SwitchTagFrom = -1;\n\s+streamInfo\.SwitchTagTo = -1;\n\s+\}/.test(reloadBlock), 'reset on reload');
+            const reloadBlock = src.slice(src.indexOf('        if (HasTriggeredPlayerReload) {'), src.indexOf('        if (HasTriggeredPlayerReload) {') + 500);
+            assert.ok(/streamInfo\.LastServedSource = '';[^\n]*\n\s+streamInfo\.SwitchTagFrom = -1;\n\s+streamInfo\.SwitchTagTo = -1;\n\s+streamInfo\.LastServedMediaSeq = -1;\n\s+streamInfo\.MainLiveSeqDiff = null;\n\s+\}/.test(reloadBlock), 'reset on reload');
             const s4 = fresh();
             mark(s4, mk(100, 15, 2));
-            s4.LastServedSource = ''; s4.SwitchTagFrom = -1; s4.SwitchTagTo = -1;
+            s4.LastServedSource = ''; s4.SwitchTagFrom = -1; s4.SwitchTagTo = -1; s4.LastServedMediaSeq = -1;
             s4.ServedSource = 'embed';
             const afterReload = mk(105, 15, 2);
             assert.strictEqual(mark(s4, afterReload), afterReload, 'nothing marked on the first playlist after a reload');
             const csi = extractFunction(file, 'createStreamInfo');
-            for (const f of ['ServedSource', 'LastServedSource', 'LastServedFullSeq', 'LastServedSeq', 'SwitchTagFrom', 'SwitchTagTo']) { assert.ok(new RegExp('^ {12}' + f + ':', 'm').test(csi), f + ' declared'); }
-            assert.strictEqual(extractFunction(file, 'markSourceSwitch'), extractFunction('vaft/vaft_testing.user.js', 'markSourceSwitch'));
+            for (const f of ['ServedSource', 'LastServedSource', 'LastServedFullSeq', 'LastServedSeq', 'LastServedMediaSeq', 'SwitchTagFrom', 'SwitchTagTo', 'MainLiveSeqDiff', 'BreakLiveSeqDiff', 'BackupSeqOffsets']) { assert.ok(new RegExp('^ {12}' + f + ':', 'm').test(csi), f + ' declared'); }
+            assert.strictEqual(extractFunction(file, 'markSourceSwitch'), extractFunction('vaft/vaft.user.js', 'markSourceSwitch'));
         });
     }
-    check('release pair: no switch marking', () => {
-        for (const f of VAFT.filter((x) => !/testing/.test(x))) { assert.ok(!read(f).includes('markSourceSwitch'), f); }
-    });
+}
+
+// 68.5.146 / 715.0.107: prevent Stream Display Ad (SDA) squeezeback/lower-third/left-third/vertical-video
+// classes and inline resize styles from shrinking/zooming the video player smaller, hide SDA wrappers
+// without tripping Twitch's document.body adsbox probe, and strip leftover stitched-ad DATERANGE lines
+// from served media playlists so stale ad UI / uBlock Origin player-hiding filters clear immediately.
+{
+    for (const file of VAFT) {
+        check(file + ': removeStitchedAdMarkers strips ad/non-live-source DATERANGEs, keeps live/session, dedupes logs, and is byte-identical', () => {
+            const fnSrc = extractFunction(file, 'removeStitchedAdMarkers');
+            assert.strictEqual(fnSrc, extractFunction('vaft/vaft.user.js', 'removeStitchedAdMarkers'));
+            const src = read(file);
+            assert.ok(src.includes('${removeStitchedAdMarkers.toString()}'), 'serialized into worker blob');
+            const logs = [];
+            const fn = new Function('console', fnSrc + '\nreturn removeStitchedAdMarkers;')({ log: (m) => logs.push(m) });
+            const media = [
+                '#EXTM3U',
+                '#EXT-X-MEDIA-SEQUENCE:100',
+                '#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad",DURATION=30.0',
+                '#EXT-X-DATERANGE:ID="q1",CLASS="twitch-ad-quartile",DURATION=7.5',
+                '#EXT-X-DATERANGE:ID="m1",CLASS="twitch-maf-ad",DURATION=15.0',
+                '#EXT-X-DATERANGE:ID="ss-ad",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="ad"',
+                '#EXT-X-DATERANGE:ID="ss-live",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="live"',
+                '#EXT-X-DATERANGE:ID="sess",CLASS="twitch-session",START-DATE="2026-12-19T00:00:00.000Z"',
+                '#EXT-X-DATERANGE:ID="trig",CLASS="twitch-trigger",START-DATE="2026-12-19T00:00:00.000Z"',
+                '#EXT-X-DATERANGE:ID="assign",CLASS="twitch-assignment",START-DATE="2026-12-19T00:00:00.000Z"',
+                '#EXTINF:2.000,live',
+                'https://example.test/live100.ts'
+            ].join('\n') + '\n';
+            const out = fn(media);
+            assert.ok(!out.includes('twitch-stitched-ad'), 'stitched-ad dropped');
+            assert.ok(!out.includes('twitch-ad-quartile'), 'ad-quartile dropped');
+            assert.ok(!out.includes('twitch-maf-ad'), 'maf-ad dropped');
+            assert.ok(!out.includes('STREAM-SOURCE="ad"'), 'non-live stream-source dropped');
+            assert.ok(out.includes('STREAM-SOURCE="live"'), 'live stream-source kept');
+            assert.ok(out.includes('CLASS="twitch-session"'), 'session kept');
+            assert.ok(out.includes('CLASS="twitch-trigger"'), 'trigger kept');
+            assert.ok(out.includes('CLASS="twitch-assignment"'), 'assignment kept');
+            assert.ok(out.includes('live100.ts'), 'segment kept');
+            // Master playlist untouched.
+            const master = '#EXTM3U\n#EXT-X-DATERANGE:ID="stitched-ad-1",CLASS="twitch-stitched-ad"\n#EXT-X-STREAM-INF:BANDWIDTH=6000000\nhttps://example.test/v.m3u8\n';
+            assert.strictEqual(fn(master), master, 'master playlist untouched');
+            // Clean playlist returns identical string.
+            const clean = '#EXTM3U\n#EXT-X-DATERANGE:ID="ss-live",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="live"\n#EXTINF:2.000,live\nhttps://example.test/live101.ts\n';
+            assert.strictEqual(fn(clean), clean, 'clean playlist untouched');
+            // CRLF line endings handled cleanly.
+            const crlfOut = fn('#EXTM3U\r\n#EXT-X-DATERANGE:ID="stitched-ad-9",CLASS="twitch-stitched-ad"\r\n#EXTINF:2.000,live\r\nhttps://example.test/live102.ts\r\n');
+            assert.ok(!crlfOut.includes('twitch-stitched-ad'), 'CRLF stitched-ad dropped');
+            assert.ok(crlfOut.includes('live102.ts'), 'CRLF segment kept');
+            // Counter-deduped logs: 120 single-marker removals log at 1, 51, 101 => 3 lines total.
+            const dedupeLogs = [];
+            const fnDedupe = new Function('console', fnSrc + '\nreturn removeStitchedAdMarkers;')({ log: (m) => dedupeLogs.push(m) });
+            const oneMarker = '#EXTM3U\n#EXT-X-DATERANGE:ID="stitched-ad-x",CLASS="twitch-stitched-ad"\n#EXTINF:2.000,live\nhttps://example.test/l.ts\n';
+            for (let i = 0; i < 120; i++) { fnDedupe(oneMarker); }
+            assert.strictEqual(dedupeLogs.length, 3, 'counter-deduped across 120 polls: ' + dedupeLogs.length);
+        });
+        check(file + ': processM3U8 drops leftover stitched-ad markers on LiveMarkerBreakEnd path when ad segments are gone', () => {
+            const pSrc = extractFunction(file, 'processM3U8');
+            const start = pSrc.indexOf('const rawAdTags = hasAdTags(textStr)');
+            const endMarker = 'if (rawAdTags && !haveAdTags && !streamInfo.IsShowingAd) {';
+            const endIdx = pSrc.indexOf(endMarker, start);
+            assert.ok(start > 0 && endIdx > start, 'LiveMarkerBreakEnd block not found in processM3U8');
+            const closeIdx = pSrc.indexOf('}', endIdx);
+            const block = pSrc.slice(start, closeIdx + 1);
+            // Also verify all 5 other call sites inside processM3U8 wrap served playlists.
+            assert.ok(pSrc.includes('return removeStitchedAdMarkers(stripAdSegments(textStr, false, streamInfo'), 'missing !currentResolution call site');
+            assert.ok((pSrc.match(/textStr = removeStitchedAdMarkers\(stripAdSegments\(textStr, false, streamInfo/g) || []).length === 2, 'missing sticky/CSAI call sites');
+            assert.ok(pSrc.includes('textStr = stripAdSegments(textStr, stripEnhanced, streamInfo') && pSrc.includes('textStr = removeStitchedAdMarkers(textStr);'), 'missing main strip call site');
+            assert.ok(pSrc.includes('if (rawAdTags) {\n                textStr = removeStitchedAdMarkers(textStr);\n            }'), 'missing else-if IsShowingAd leftover call site');
+            const deps = [
+                'declareOptions',
+                'hasAdTags',
+                'reportUnmarkedAdSegments',
+                'getLiveMarkerAdOver',
+                'getDeclaredAdWindow',
+                'getHeldAdSegmentUrls',
+                'parseAttributes',
+                'getPlaylistLiveSeqDiff',
+                'earlyReleasePlaylist',
+                'removeStitchedAdMarkers',
+                'createStreamInfo'
+            ].map((n) => extractFunction(file, n)).join('\n');
+            const runner = new Function(
+                'console',
+                deps + '\n'
+                + 'declareOptions(globalThis);\n'
+                + 'const scope = {};\n'
+                + 'declareOptions(scope);\n'
+                + 'const AdSignifiers = scope.AdSignifiers;\n'
+                + 'const AdSegmentCache = new Map();\n'
+                + 'const LiveMarkerBreakEnd = true;\n'
+                + 'const EarlyAdRelease = true;\n'
+                + 'const SimulatedAdsDepth = 0;\n'
+                + 'return function run(textStr) {\n'
+                + '    const streamInfo = createStreamInfo();\n'
+                + '    streamInfo.IsShowingAd = false;\n'
+                + '    streamInfo.LiveMarkerCleanPolls = 0;\n'
+                + '    ' + block + '\n'
+                + '    return { out: textStr, haveAdTags, rawAdTags, cleanPolls: streamInfo.LiveMarkerCleanPolls };\n'
+                + '};'
+            )({ log: () => {} });
+            // Ad ended 20s before first segment, NO ad segments listed (firstTrailingLive === 0).
+            const leftover = [
+                '#EXTM3U',
+                '#EXT-X-MEDIA-SEQUENCE:200',
+                '#EXT-X-DATERANGE:ID="stitched-ad-done",CLASS="twitch-stitched-ad",START-DATE="2026-12-19T00:00:00.000Z",DURATION=15.0',
+                '#EXT-X-DATERANGE:ID="ss-ad",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="ad"',
+                '#EXT-X-DATERANGE:ID="ss-live",CLASS="twitch-stream-source",X-TV-TWITCH-STREAM-SOURCE="live"',
+                '#EXT-X-PROGRAM-DATE-TIME:2026-12-19T00:00:35.000Z',
+                '#EXTINF:2.000,live',
+                'https://example.test/live200.ts',
+                '#EXT-X-PROGRAM-DATE-TIME:2026-12-19T00:00:37.000Z',
+                '#EXTINF:2.000,live',
+                'https://example.test/live201.ts'
+            ].join('\n') + '\n';
+            const res = runner(leftover);
+            assert.strictEqual(res.rawAdTags, true, 'rawAdTags detected');
+            assert.strictEqual(res.haveAdTags, false, 'counted clean by LiveMarkerBreakEnd');
+            assert.strictEqual(res.cleanPolls, 1, 'incremented LiveMarkerCleanPolls');
+            assert.ok(!res.out.includes('twitch-stitched-ad'), 'leftover stitched-ad marker dropped');
+            assert.ok(!res.out.includes('STREAM-SOURCE="ad"'), 'leftover non-live stream-source dropped');
+            assert.ok(res.out.includes('STREAM-SOURCE="live"'), 'live stream-source preserved');
+            assert.ok(res.out.includes('live200.ts'), 'live segment preserved');
+        });
+        check(file + ': ensureSdaNoShrinkStyle injects scoped idempotent no-shrink stylesheet and stays byte-identical', () => {
+            const src = read(file);
+            const fnSrc = extractFunction(file, 'ensureSdaNoShrinkStyle');
+            assert.strictEqual(fnSrc, extractFunction('vaft/vaft.user.js', 'ensureSdaNoShrinkStyle'));
+            assert.ok(src.includes('ensureSdaNoShrinkStyle();'), 'called at init / overlay tick');
+            const appended = [];
+            const byId = new Map();
+            const doc = {
+                head: { appendChild: (el) => { appended.push(el); if (el.id) { byId.set(el.id, el); } } },
+                documentElement: { appendChild: (el) => { appended.push(el); if (el.id) { byId.set(el.id, el); } } },
+                getElementById: (id) => byId.get(id) || null,
+                createElement: (tag) => ({ tagName: tag.toUpperCase(), id: '', textContent: '' })
+            };
+            const fn = new Function('document', fnSrc + '\nreturn ensureSdaNoShrinkStyle;')(doc);
+            fn();
+            fn();
+            assert.strictEqual(appended.length, 1, 'idempotent: only appended once');
+            assert.strictEqual(appended[0].id, 'tas-sda-layout-fix');
+            const css = appended[0].textContent;
+            assert.ok(css.includes('[class*="video-player--stream-display-ad"]'), 'locks SDA player size');
+            assert.ok(css.includes('width: 100% !important'), 'forces 100% width');
+            assert.ok(css.includes('height: 100% !important'), 'forces 100% height');
+            assert.ok(css.includes('inset: 0 !important'), 'locks inset');
+            assert.ok(css.includes('inset-inline-start: 0 !important'), 'locks inset-inline-start');
+            assert.ok(css.includes('inset-inline-end: 0 !important'), 'locks inset-inline-end');
+            assert.ok(css.includes('transform: none !important'), 'cancels SDA transform');
+            assert.ok(css.includes('[data-test-selector="sda-wrapper"]'), 'hides sda-wrapper');
+            assert.ok(css.includes('[data-test-selector="shoppable-sda-wrapper"]'), 'hides shoppable-sda-wrapper');
+            assert.ok(css.includes('.video-player .stream-display-ad__wrapper'), 'scopes stream-display-ad__wrapper to .video-player');
+            const unscoped = css.replace(/\.video-player \.stream-display-ad__wrapper/g, '');
+            assert.ok(!unscoped.includes('.stream-display-ad__wrapper'), 'must not match document.body adsbox probe');
+            // Falls back to documentElement when head is null at document-start.
+            const deAppended = [];
+            const docNoHead = {
+                head: null,
+                documentElement: { appendChild: (el) => deAppended.push(el) },
+                getElementById: () => null,
+                createElement: () => ({ id: '', textContent: '' })
+            };
+            new Function('document', fnSrc + '\nreturn ensureSdaNoShrinkStyle;')(docNoHead)();
+            assert.strictEqual(deAppended.length, 1, 'documentElement fallback');
+        });
+        check(file + ': neutralizeSdaLayout and ensureSdaLayoutObserver strip SDA classes and inline shrink styles cleanly', () => {
+            const nSrc = extractFunction(file, 'neutralizeSdaLayout');
+            const oSrc = extractFunction(file, 'ensureSdaLayoutObserver');
+            assert.strictEqual(nSrc, extractFunction('vaft/vaft.user.js', 'neutralizeSdaLayout'));
+            assert.strictEqual(oSrc, extractFunction('vaft/vaft.user.js', 'ensureSdaLayoutObserver'));
+            const makeEl = (classes, attrs, styleInit) => {
+                const classSet = new Set(classes);
+                const styleMap = new Map(Object.entries(styleInit || {}));
+                const removedProps = [];
+                const classList = {
+                    get length() { return classSet.size; },
+                    remove: (c) => classSet.delete(c),
+                    has: (c) => classSet.has(c)
+                };
+                const proxyClassList = new Proxy(classList, {
+                    get(target, prop) {
+                        if (typeof prop === 'string' && /^\d+$/.test(prop)) {
+                            return [...classSet][Number(prop)];
+                        }
+                        return target[prop];
+                    }
+                });
+                return {
+                    classList: proxyClassList,
+                    _classes: classSet,
+                    _style: styleMap,
+                    _removedProps: removedProps,
+                    getAttribute: (k) => (attrs && attrs[k]) || null,
+                    style: {
+                        getPropertyValue: (k) => styleMap.get(k) || '',
+                        removeProperty: (k) => { removedProps.push(k); styleMap.delete(k); }
+                    }
+                };
+            };
+            const sdaPlayer = makeEl(['video-player', 'video-player--stream-display-ad_squeezeback', 'video-player--stream-display-ad_vertical-video', 'video-player--stream-display-ad_lower-third', 'video-player--stream-display-ad_left-third'], {}, {});
+            const videoRefShrink = makeEl(['video-ref'], { 'data-a-target': 'video-ref' }, { width: 'calc(0.75 * 100%)', height: 'calc(1 * 100% - 80px)', 'inset-inline-start': '120px', 'inset-inline-end': '0px', transform: 'translateY(-50%)' });
+            const videoRefNormal = makeEl(['video-ref'], { 'data-a-target': 'video-ref' }, { opacity: '1', width: '100%' });
+            const makeRoot = (rootEl, sdaNodes, videoRefs) => ({
+                classList: rootEl.classList,
+                getAttribute: rootEl.getAttribute,
+                style: rootEl.style,
+                querySelectorAll: (sel) => {
+                    if (sel.includes('video-player--stream-display-ad')) { return sdaNodes; }
+                    if (sel.includes('video-ref')) { return videoRefs; }
+                    return [];
+                }
+            });
+            let observedCalls = 0;
+            let disconnectedCalls = 0;
+            let observerCb = null;
+            class FakeMO {
+                constructor(cb) { observerCb = cb; }
+                observe() { observedCalls++; }
+                disconnect() { disconnectedCalls++; }
+            }
+            const { neutralizeSdaLayout, ensureSdaLayoutObserver } = new Function('MutationObserver', nSrc + '\n' + oSrc + '\nreturn { neutralizeSdaLayout, ensureSdaLayoutObserver };')(FakeMO);
+            // Case 1: SDA classes on root + inline shrink styles on video-ref.
+            const root1 = makeRoot(sdaPlayer, [], [videoRefShrink]);
+            ensureSdaLayoutObserver(root1);
+            assert.strictEqual(observedCalls, 1, 'attached observer once');
+            assert.ok(sdaPlayer._classes.has('video-player'), 'kept base video-player class');
+            for (const c of ['video-player--stream-display-ad_squeezeback', 'video-player--stream-display-ad_vertical-video', 'video-player--stream-display-ad_lower-third', 'video-player--stream-display-ad_left-third']) {
+                assert.ok(!sdaPlayer._classes.has(c), 'removed ' + c);
+            }
+            assert.strictEqual(videoRefShrink._style.size, 0, 'cleared all inline shrink props');
+            const firstRemoveCount = videoRefShrink._removedProps.length;
+            neutralizeSdaLayout(root1);
+            assert.strictEqual(videoRefShrink._removedProps.length, firstRemoveCount, 'no redundant removeProperty on repeat');
+            // Case 2: Re-attaching to same root is a no-op.
+            ensureSdaLayoutObserver(root1);
+            assert.strictEqual(observedCalls, 1, 'did not duplicate observer');
+            assert.strictEqual(disconnectedCalls, 0, 'did not disconnect active observer');
+            // Case 3: Normal inline style without SDA class or shrink props is untouched.
+            const cleanRoot = makeRoot(makeEl(['video-player'], {}, {}), [], [videoRefNormal]);
+            ensureSdaLayoutObserver(cleanRoot);
+            assert.strictEqual(disconnectedCalls, 1, 'disconnected previous root observer');
+            assert.strictEqual(observedCalls, 2, 'observed new root');
+            assert.strictEqual(videoRefNormal._style.get('opacity'), '1', 'normal opacity untouched');
+            assert.strictEqual(videoRefNormal._style.get('width'), '100%', 'normal width untouched');
+            // Case 4: Inline-only shrink (OUTSTREAM_VERTICAL_VIDEO without class on node) triggers via observer.
+            videoRefNormal._style.set('inset-inline-start', '80px');
+            observerCb();
+            assert.ok(!videoRefNormal._style.has('inset-inline-start'), 'cleared inline-only inset-inline-start');
+            assert.ok(!videoRefNormal._style.has('width'), 'cleared width alongside inset-inline-start');
+            assert.strictEqual(videoRefNormal._style.get('opacity'), '1', 'unrelated opacity still untouched');
+        });
+    }
 }
