@@ -1,3 +1,5 @@
+Forked from [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions).
+
 Originally forked from [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) (archived).
 
 # TwitchAdSolutions
