@@ -7633,7 +7633,7 @@ function testingHoldMain() {
 // (xBandaku/TwitchAdSolutions 5b3554f.) Runs the shipped pruneStreamInfos in every file with one.
 function pruneKeepsNewest() {
     console.log('--- stream cleanup keeps the stream last watched ---');
-    const FILES = [VAFT[0], VAFT[1]].concat(VSN);
+    const FILES = VAFT.concat(VSN);
     const MIN = 60000, NOW = 100 * 60 * MIN;
     const run = (file, streams) => {
         const prune = extractFunction(file, 'pruneStreamInfos');
@@ -11428,18 +11428,316 @@ function perfOptimizationInvariants() {
             assert.ok(walksAfterFirst >= 1, 'initial lookup walked fiber tree');
             now += 600;
             const second = get();
-            assert.strictEqual(second.player, playerInstance);
+            assert.strictEqual(second, first, 'cache hit reuses exact pair object (zero extra allocation)');
             assert.strictEqual(walkChecks, walksAfterFirst, 'cache hit skipped fiber walk');
             videoConnected = false;
             now += 600;
             get();
             assert.ok(walkChecks > walksAfterFirst, 'disconnected video invalidated cache');
             videoConnected = true;
-            get();
+            const afterReconnect = get();
             const walksAfterReconnect = walkChecks;
             now += 5001;
-            get();
+            const afterTtl = get();
             assert.ok(walkChecks > walksAfterReconnect, '5s TTL invalidated cache');
+            assert.notStrictEqual(afterTtl, afterReconnect, 'fresh lookup after 5s TTL builds new pair');
+        });
+        check(file + ': hideTwitchAdOverlays skips primary live <video>, hides/mutes ad <video> even when hidden, and restores recycled <video>', () => {
+            let hidden = false;
+            let rootQsaCalls = 0;
+            let docQsaCalls = 0;
+            let primarySrcReads = 0;
+            let primaryAttrReads = 0;
+            const makeStyle = () => {
+                const map = new Map();
+                return {
+                    _map: map,
+                    setProperty: (k, v) => map.set(k, v),
+                    removeProperty: (k) => map.delete(k),
+                    getPropertyValue: (k) => map.get(k) || ''
+                };
+            };
+            const primaryVideo = {
+                dataset: {},
+                muted: false,
+                paused: false,
+                style: makeStyle(),
+                get currentSrc() { primarySrcReads++; return 'blob:https://www.twitch.tv/live-1'; },
+                getAttribute(k) { primaryAttrReads++; return k === 'src' ? null : null; },
+                getElementsByTagName() { return []; }
+            };
+            let adPaused = false;
+            let adSrc = 'https://m.media-amazon.com/images/ad.mp4';
+            const adVideo = {
+                dataset: {},
+                muted: false,
+                get paused() { return adPaused; },
+                pause() { adPaused = true; },
+                style: makeStyle(),
+                get currentSrc() { return adSrc; },
+                getAttribute() { return null; },
+                getElementsByTagName() { return []; }
+            };
+            const playerRoot = {
+                isConnected: true,
+                classList: { length: 0, remove() {} },
+                style: makeStyle(),
+                getAttribute() { return null; },
+                querySelectorAll() { rootQsaCalls++; return []; }
+            };
+            const videos = [primaryVideo];
+            const styleEl = { id: 'tas-sda-layout-fix', isConnected: true };
+            const doc = {
+                pictureInPictureElement: null,
+                location: { href: 'https://www.twitch.tv/testchannel' },
+                head: { appendChild() {} },
+                documentElement: { appendChild() {} },
+                getElementById: (id) => (id === 'tas-sda-layout-fix' ? styleEl : null),
+                createElement: () => ({ id: '', textContent: '', isConnected: true }),
+                querySelectorAll: () => { docQsaCalls++; return []; },
+                getElementsByTagName: (tag) => (tag === 'video' ? videos : [])
+            };
+            class FakeMO { observe() {} disconnect() {} }
+            const scope = new Function(
+                'document', 'MutationObserver', 'isDocumentHidden', 'console', 'URL',
+                'let cachedPlayerRootDiv = null, playerForMonitoringBuffering = null, loggedSdaHide = false;\n'
+                + 'const getIndependentVideoAdLabel = () => "";\n'
+                + extractFunction(file, 'ensureSdaNoShrinkStyle') + '\n'
+                + extractFunction(file, 'neutralizeSdaLayout') + '\n'
+                + extractFunction(file, 'ensureSdaLayoutObserver') + '\n'
+                + extractFunction(file, 'hideTwitchAdOverlays') + '\n'
+                + 'return { hideTwitchAdOverlays, setRoot: (r) => { cachedPlayerRootDiv = r; }, setPlayer: (p) => { playerForMonitoringBuffering = p; } };'
+            )(doc, FakeMO, () => hidden, { log: () => {} }, URL);
+            scope.setRoot(playerRoot);
+            scope.setPlayer({ player: { getHTMLVideoElement: () => primaryVideo } });
+            // First tick attaches observer; steady-state tick skips both document and root QSA and primary video reads.
+            scope.hideTwitchAdOverlays(false, primaryVideo);
+            rootQsaCalls = 0; docQsaCalls = 0; primarySrcReads = 0; primaryAttrReads = 0;
+            scope.hideTwitchAdOverlays(false, primaryVideo);
+            assert.strictEqual(docQsaCalls, 0, 'no full-document QSA on steady-state tick');
+            assert.strictEqual(rootQsaCalls, 0, 'no player-root QSA while observer is active');
+            assert.strictEqual(primarySrcReads, 0, 'primary live <video> skipped without reading currentSrc');
+            assert.strictEqual(primaryAttrReads, 0, 'primary live <video> skipped without reading src attr');
+            // Hidden tab (no PiP): skips visual SDA sweeps even on unobserved/normal tick, but STILL hides & mutes separate ad <video>.
+            hidden = true;
+            videos.push(adVideo);
+            scope.hideTwitchAdOverlays(false, primaryVideo);
+            assert.strictEqual(rootQsaCalls, 0, 'visual SDA sweep skipped while hidden');
+            assert.strictEqual(adVideo.dataset.tasAdHidden, '1', 'ad <video> marked hidden while tab hidden');
+            assert.strictEqual(adVideo.style._map.get('display'), 'none', 'ad <video> hidden while tab hidden');
+            assert.strictEqual(adVideo.muted, true, 'ad <video> muted while tab hidden');
+            assert.strictEqual(adPaused, true, 'ad <video> paused while tab hidden');
+            assert.strictEqual(primarySrcReads, 0, 'primary live <video> still skipped');
+            // Recycled ad <video> promoted to primary live stream is still restored cleanly.
+            hidden = false;
+            adSrc = 'blob:https://www.twitch.tv/live-2';
+            scope.hideTwitchAdOverlays(false, adVideo);
+            assert.strictEqual(adVideo.dataset.tasAdHidden, undefined, 'recycled <video> unmarked');
+            assert.strictEqual(adVideo.style._map.has('display'), false, 'recycled <video> display restored');
+            assert.strictEqual(adVideo.muted, false, 'recycled <video> unmuted');
+        });
+        check(file + ': ensureSdaLayoutObserver filters irrelevant chrome mutations while catching SDA class/style/childList and empty-arg calls', () => {
+            const nSrc = extractFunction(file, 'neutralizeSdaLayout');
+            const oSrc = extractFunction(file, 'ensureSdaLayoutObserver');
+            let sweepCount = 0;
+            let observerCb = null;
+            class FakeMO {
+                constructor(cb) { observerCb = cb; }
+                observe() {}
+                disconnect() {}
+            }
+            const makeStyle = (init) => {
+                const map = new Map(Object.entries(init || {}));
+                return {
+                    _map: map,
+                    getPropertyValue: (k) => map.get(k) || '',
+                    setProperty: (k, v) => map.set(k, v),
+                    removeProperty: (k) => map.delete(k)
+                };
+            };
+            const videoRef = {
+                classList: { length: 0, remove() {} },
+                getAttribute: (k) => (k === 'data-a-target' ? 'video-ref' : null),
+                style: makeStyle({ opacity: '1' })
+            };
+            const sdaRootClasses = new Set(['video-player']);
+            const rootClassList = new Proxy({
+                get length() { return sdaRootClasses.size; },
+                remove: (c) => sdaRootClasses.delete(c)
+            }, {
+                get(t, p) { return typeof p === 'string' && /^\d+$/.test(p) ? [...sdaRootClasses][Number(p)] : t[p]; }
+            });
+            const playerRoot = {
+                classList: rootClassList,
+                get className() { return [...sdaRootClasses].join(' '); },
+                getAttribute: () => null,
+                style: makeStyle(),
+                querySelectorAll: (sel) => {
+                    sweepCount++;
+                    if (sel.includes('video-ref')) { return [videoRef]; }
+                    return [];
+                }
+            };
+            const { ensureSdaLayoutObserver } = new Function('MutationObserver', 'console', 'let loggedSdaHide = false;\n' + nSrc + '\n' + oSrc + '\nreturn { ensureSdaLayoutObserver };')(FakeMO, { log: () => {} });
+            ensureSdaLayoutObserver(playerRoot);
+            sweepCount = 0;
+            // Irrelevant chrome class/style mutations and non-shrink video-ref style mutation must NOT trigger neutralizeSdaLayout.
+            const chromeBtn = { className: 'player-controls__button player-controls__button--hover', getAttribute: () => null, style: makeStyle({ left: '42px' }) };
+            observerCb([
+                { type: 'attributes', attributeName: 'class', target: chromeBtn },
+                { type: 'attributes', attributeName: 'style', target: chromeBtn },
+                { type: 'attributes', attributeName: 'style', target: videoRef }
+            ]);
+            assert.strictEqual(sweepCount, 0, 'irrelevant chrome mutations skipped neutralizeSdaLayout');
+            // SDA class mutation triggers sweep & removes SDA class.
+            sdaRootClasses.add('video-player--stream-display-ad_squeezeback');
+            observerCb([{ type: 'attributes', attributeName: 'class', target: playerRoot }]);
+            assert.ok(sweepCount > 0, 'SDA class mutation triggered neutralizeSdaLayout');
+            assert.ok(!sdaRootClasses.has('video-player--stream-display-ad_squeezeback'), 'SDA class removed');
+            // video-ref inline shrink mutation triggers sweep & clears shrink styles.
+            sweepCount = 0;
+            videoRef.style._map.set('inset-inline-start', '80px');
+            observerCb([{ type: 'attributes', attributeName: 'style', target: videoRef }]);
+            assert.ok(sweepCount > 0, 'video-ref shrink style mutation triggered neutralizeSdaLayout');
+            assert.ok(!videoRef.style._map.has('inset-inline-start'), 'inline shrink style cleared');
+            // childList sda-wrapper insertion hides wrapper directly and sweeps.
+            sweepCount = 0;
+            const sdaWrap = { nodeType: 1, dataset: {}, style: makeStyle(), getAttribute: (k) => (k === 'data-test-selector' ? 'sda-wrapper' : null) };
+            observerCb([{ type: 'childList', addedNodes: [sdaWrap] }]);
+            assert.strictEqual(sdaWrap.dataset.tasHidden, '', 'childList sda-wrapper marked hidden');
+            assert.strictEqual(sdaWrap.style._map.get('display'), 'none', 'childList sda-wrapper hidden');
+            assert.ok(sweepCount > 0, 'childList sda-wrapper triggered neutralizeSdaLayout');
+            // Empty/omitted mutations argument falls back to neutralizeSdaLayout.
+            sweepCount = 0;
+            observerCb();
+            assert.ok(sweepCount > 0, 'omitted mutations fell back to neutralizeSdaLayout');
+            sweepCount = 0;
+            observerCb([]);
+            assert.ok(sweepCount > 0, 'empty mutations array fell back to neutralizeSdaLayout');
+        });
+        check(file + ': multi-tab localStorage & Firefox localStorageHookFailed reload never clobber another tab or misread mute intent', () => {
+            const src = read(file);
+            const A = '        // Hooks for preserving volume / resolution\n';
+            const B = "            localStorageHookFailed = true;\n        }\n";
+            const hookSlice = src.slice(src.indexOf(A), src.indexOf(B, src.indexOf(A)) + B.length);
+            const METHODS = ['getItem', 'setItem', 'removeItem'];
+            const makeStorage = (init, readOnlyMethods) => {
+                const data = new Map(Object.entries(init || {}));
+                const methods = {
+                    getItem(k) { return data.has(k) ? data.get(k) : null; },
+                    setItem(k, v) { data.set(k, String(v)); },
+                    removeItem(k) { data.delete(k); }
+                };
+                const target = Object.assign({}, methods);
+                const proxy = new Proxy(target, {
+                    get(t, k) { return k in t ? t[k] : (data.has(k) ? data.get(k) : undefined); },
+                    set(t, k, v) {
+                        if (METHODS.includes(k)) {
+                            if (readOnlyMethods) { return true; }
+                            t[k] = v;
+                        } else {
+                            data.set(k, String(v));
+                        }
+                        return true;
+                    }
+                });
+                return { proxy, data };
+            };
+            // Part 1: Hooked Chrome mode — restoreKey does not clobber another tab's values in shared storage.
+            {
+                const st = makeStorage({ volume: '0.5', 'video-muted': '{"default":false}', 'video-quality': '{"default":"1080p60"}' }, false);
+                const listeners = {};
+                const win = { addEventListener: (type, fn) => { listeners[type] = fn; } };
+                const tasHook = {};
+                new Function('localStorage', 'window', 'maskAsNative', 'console', 'tasLocalStorageHook',
+                    'let localStorageHookFailed = false;\n' + hookSlice)(st.proxy, win, (fn) => fn, { log: () => {} }, tasHook);
+                // Another tab changes shared volume to 0.9 before our reload.
+                st.data.set('volume', '0.9');
+                listeners.storage({ storageArea: st.proxy, key: 'volume', newValue: '0.9' });
+                assert.strictEqual(tasHook.canWriteReal('volume'), false, 'diverged key is owned by another tab');
+                tasHook.restoreKey('volume', '0.5', false, tasHook.getOtherTabEpoch('volume'));
+                assert.strictEqual(st.proxy.getItem('volume'), '0.5', 'this tab keeps its own volume');
+                assert.strictEqual(st.data.get('volume'), '0.9', 'shared localStorage volume not clobbered');
+                // Another tab changes video-muted DURING our 3s reload window (after ownedReal=true at t=0).
+                const mutedEpoch0 = tasHook.getOtherTabEpoch('video-muted');
+                assert.strictEqual(tasHook.canWriteReal('video-muted'), true);
+                st.data.set('video-muted', '{"default":true}');
+                listeners.storage({ storageArea: st.proxy, key: 'video-muted', newValue: '{"default":true}' });
+                tasHook.restoreKey('video-muted', '{"default":false}', true, mutedEpoch0);
+                assert.strictEqual(st.proxy.getItem('video-muted'), '{"default":false}', 'this tab restores its own mute cache');
+                assert.strictEqual(st.data.get('video-muted'), '{"default":true}', 'other tab newer mute in shared storage not clobbered');
+                // Racing write from another tab whose storage event hasn't arrived yet is also not clobbered.
+                const qEpoch0 = tasHook.getOtherTabEpoch('video-quality');
+                st.data.set('video-quality', '{"default":"160p30"}');
+                tasHook.restoreKey('video-quality', '{"default":"1080p60"}', true, qEpoch0);
+                assert.strictEqual(st.data.get('video-quality'), '{"default":"160p30"}', 'in-flight other-tab write not clobbered');
+                // Single-tab Twitch autoplay-mute during setSrc (goes through setItem, no other-tab storage event) IS restored.
+                st.proxy.setItem('video-quality', '{"default":"720p60"}');
+                const singleEpoch = tasHook.getOtherTabEpoch('video-quality');
+                st.proxy.setItem('video-quality', '{"default":"360p30"}');// simulated setSrc overwrite
+                tasHook.restoreKey('video-quality', '{"default":"720p60"}', true, singleEpoch);
+                assert.strictEqual(st.data.get('video-quality'), '{"default":"720p60"}', 'single-tab restore still writes shared storage');
+            }
+            // Part 2: Firefox (localStorageHookFailed = true) — userIntendedMute uses this tab's player.core.state.muted,
+            // and 3s restore skips keys modified by another tab during the reload window.
+            {
+                const st = makeStorage({ 'video-muted': '{"default":true}', volume: '0.2', 'video-quality': '{"default":"auto"}' }, true);
+                const listeners = {};
+                const win = { addEventListener: (type, fn) => { listeners[type] = fn; } };
+                const tasHook = {};
+                const timers = [];
+                const postReloadVideo = { muted: true, paused: false, ended: false, readyState: 4, buffered: { length: 0 } };
+                const player = {
+                    core: { paused: false, state: { muted: false, volume: 0.8, quality: { group: '1080p60' } } },
+                    isPaused: () => false,
+                    play: () => Promise.resolve(),
+                    getHTMLVideoElement: () => postReloadVideo
+                };
+                const stateNode = { setSrc() {} };
+                const runReload = new Function(
+                    'localStorage', 'window', 'document', 'maskAsNative', 'console', 'tasLocalStorageHook', 'setTimeout',
+                    'player', 'stateNode', 'postReloadVideo',
+                    'let localStorageHookFailed = false;\n'
+                    + 'const iosSoftReload = false, RecoverFromSilentMute = false;\n'
+                    + 'const playerBufferState = { userPauseIntent: false, loggedPauseIntent: false, weJustPaused: 0, lastFixTime: 0, numSame: 0, lastReloadAt: 0, adStallStartAt: 0, vaftEverUnmuted: false };\n'
+                    + 'const getPlayerAndState = () => ({ player, state: stateNode });\n'
+                    + 'const getPlayerVideoElement = () => postReloadVideo;\n'
+                    + 'const describeFfzForLog = () => "", describePausedLanding = () => "";\n'
+                    + 'const armFfzCompressorResume = () => {}, postTwitchWorkerMessage = () => {}, startDriftCorrection = () => {}, playPlayer = () => {};\n'
+                    + extractFunction(file, 'isFixedQualityPreference') + '\n'
+                    + hookSlice + '\n'
+                    + extractFunction(file, 'doTwitchPlayerTask') + '\n'
+                    + 'return { doTwitchPlayerTask, failed: () => localStorageHookFailed };'
+                )(st.proxy, win, { pictureInPictureElement: null, addEventListener() {}, removeEventListener() {} },
+                  (fn) => fn, { log: () => {} }, tasHook, (fn, ms) => { timers.push({ fn, ms }); return 1; },
+                  player, stateNode, postReloadVideo);
+                assert.strictEqual(runReload.failed(), true, 'Firefox mode detected localStorageHookFailed');
+                runReload.doTwitchPlayerTask(false, true, 'soft', true);
+                // Another tab updates volume during our 3s reload window.
+                st.data.set('volume', '0.95');
+                listeners.storage({ storageArea: st.proxy, key: 'volume', newValue: '0.95' });
+                const restoreTimer = timers.find((t) => t.ms === 3000);
+                assert.ok(restoreTimer, '3000ms restore timer scheduled');
+                restoreTimer.fn();
+                assert.strictEqual(postReloadVideo.muted, false, 'Firefox unmutes using THIS tab player.core.state.muted (not Tab B localStorage)');
+                assert.strictEqual(st.data.get('volume'), '0.95', 'Firefox 3s restore did not clobber another tab newer volume');
+            }
+        });
+        check(file + ': getWasmWorkerJs.cache is bounded to 1 latest blob entry', () => {
+            let xhrCalls = 0;
+            class FakeXHR {
+                open(_m, url) { this.url = url; }
+                overrideMimeType() {}
+                send() { xhrCalls++; this.responseText = '/*worker:' + this.url + '*/'; }
+            }
+            const fn = new Function('XMLHttpRequest', extractFunction(file, 'getWasmWorkerJs') + '\nreturn getWasmWorkerJs;')(FakeXHR);
+            assert.strictEqual(fn('blob:https://www.twitch.tv/1'), '/*worker:blob:https://www.twitch.tv/1*/');
+            assert.strictEqual(fn('blob:https://www.twitch.tv/1'), '/*worker:blob:https://www.twitch.tv/1*/');
+            assert.strictEqual(xhrCalls, 1, 'second call hit cache');
+            assert.deepStrictEqual(Object.keys(fn.cache), ['blob:https://www.twitch.tv/1']);
+            assert.strictEqual(fn('blob:https://www.twitch.tv/2'), '/*worker:blob:https://www.twitch.tv/2*/');
+            assert.strictEqual(xhrCalls, 2, 'new blob URL fetched once');
+            assert.deepStrictEqual(Object.keys(fn.cache), ['blob:https://www.twitch.tv/2'], 'prior blob entry evicted so cache stays bounded to 1');
         });
         check(file + ': ensureSdaNoShrinkStyle skips getElementById while cached style is connected', () => {
             let getByIdCalls = 0;

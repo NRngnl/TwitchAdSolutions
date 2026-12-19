@@ -171,6 +171,33 @@
         scope.IsAdStrippingEnabled = true;
         scope.AdSegmentCache = new Map();
         scope.AllSegmentsAreAdSegments = false;
+        scope.StreamInfoMaxAgeMs = 30 * 60 * 1000;
+    }
+    function pruneStreamInfos() {
+        const now = Date.now();
+        // Never the most recently seen stream. A paused player stops polling, so LastSeenAt stops
+        // moving; after 30 minutes paused this deleted the registration of the stream still on
+        // screen, and on resume Twitch can keep fetching the same variant without a new master,
+        // so its playlists -- ads included -- went through unprocessed. Older channels still
+        // expire. (xBandaku/TwitchAdSolutions 5b3554f.)
+        let newest = null;
+        for (const channelName in StreamInfos) {
+            const candidate = StreamInfos[channelName];
+            if (candidate && candidate.LastSeenAt && (!newest || candidate.LastSeenAt >= newest.LastSeenAt)) {
+                newest = candidate;
+            }
+        }
+        for (const channelName in StreamInfos) {
+            const streamInfo = StreamInfos[channelName];
+            if (!streamInfo || !streamInfo.LastSeenAt || (streamInfo !== newest && (now - streamInfo.LastSeenAt) > StreamInfoMaxAgeMs)) {
+                if (streamInfo && streamInfo.Urls) {
+                    for (const url in streamInfo.Urls) {
+                        delete StreamInfosByUrl[url];
+                    }
+                }
+                delete StreamInfos[channelName];
+            }
+        }
     }
     function maskAsNative(fn, name) {
         fn.toString = () => 'function ' + name + '() { [native code] }';
@@ -186,6 +213,7 @@
         return {
             // Identity
             ChannelName: channelName,
+            LastSeenAt: Date.now(),
             EncodingsM3U8: encodingsM3u8,
             UsherParams: usherParams,
             // Resolutions / URL map
@@ -434,6 +462,7 @@
     }
     let isActivelyStrippingAds = false;
     let localStorageHookFailed = false;
+    const tasLocalStorageHook = {};
     const twitchWorkers = [];
     let cachedRootNode = null;// Cached #root DOM element (never changes in React SPAs)
     let cachedPlayerRootDiv = null;// Cached .video-player element
@@ -595,9 +624,13 @@
                     ${capturePlaylistPoll.toString()}
                     ${getServerTimeFromM3u8.toString()}
                     ${replaceServerTimeInM3u8.toString()}
+                    ${pruneStreamInfos.toString()}
                     ${createStreamInfo.toString()}
                     const workerString = getWasmWorkerJs(${JSON.stringify(String(twitchBlobUrl))});
                     declareOptions(self);
+                    if (!self.__tasPruneInterval) {
+                        self.__tasPruneInterval = setInterval(pruneStreamInfos, 5 * 60 * 1000);
+                    }
                     ReloadPlayerAfterAd = ${ReloadPlayerAfterAd};
                     ReloadCooldownSeconds = ${ReloadCooldownSeconds};
                     DisableReloadCap = ${DisableReloadCap};
@@ -992,6 +1025,7 @@
         req.overrideMimeType("text/javascript");
         req.send();
         const text = req.responseText;
+        getWasmWorkerJs.cache = Object.create(null);
         getWasmWorkerJs.cache[twitchBlobUrl] = text;
         return text;
     }
@@ -1200,6 +1234,7 @@
                                         }
                                     }
                                 }
+                                streamInfo.LastSeenAt = Date.now();
                                 // Note: do NOT set streamInfo.LastPlayerReload here. It was previously
                                 // set unconditionally on new stream session creation, which caused the
                                 // first end-of-break reload of every new channel to be blocked by
@@ -2990,6 +3025,7 @@
         if (!streamInfo) {
             return textStr;
         }
+        streamInfo.LastSeenAt = Date.now();
         streamInfo.ServedSource = 'main';// a backup commit below says otherwise (markSourceSwitch)
         if (HasTriggeredPlayerReload) {
             HasTriggeredPlayerReload = false;
@@ -4712,6 +4748,7 @@
     }
     const playerBufferState = {
         channelName: null,
+        lastM3u8Path: '',
         stallFirstAt: 0,// When the current run of frozen stall-check ticks began (numSame went 0 -> 1); see PlayerBufferingMinStallMs
         ivsCrashTimes: [],// IVS WASM crash timestamps, 60s rolling window — survives reloads, unlike the per-worker `crashed` flag
         gapJumpLastPosition: -1,// Playhead at the previous tick; -1 is the post-seek reset sentinel
@@ -4902,17 +4939,17 @@
         // Mirrors GosuDRM/TTV-AB v9.8.4.
         let rescheduleDelay = PlayerBufferingDelay;
         try {
+        const now = Date.now();
+        let tickVideo = null;
         // Fresh player lookup every tick (avoids stale ref when Twitch restarts its own player)
         playerForMonitoringBuffering = null;
         {
             const playerAndState = getPlayerAndState();
             if (playerAndState && playerAndState.player && playerAndState.state) {
-                playerForMonitoringBuffering = {
-                    player: playerAndState.player,
-                    state: playerAndState.state
-                };
+                playerForMonitoringBuffering = playerAndState;
                 // Track user pause intent on the video element (once per element)
                 const video = playerAndState.player.getHTMLVideoElement?.();
+                tickVideo = video;
                 if (video && !video.__tasIntentHooked) {
                     video.__tasIntentHooked = true;
                     video.addEventListener('pause', () => {
@@ -4950,9 +4987,10 @@
                 const state = playerForMonitoringBuffering.state;
                 if (!player.core) {
                     playerForMonitoringBuffering = null;
-                } else if (state.props?.content?.type === 'live' && !player.isPaused() && !player.getHTMLVideoElement()?.ended && (player.getHTMLVideoElement()?.readyState ?? 0) >= 1 && playerBufferState.lastFixTime <= Date.now() - PlayerBufferingMinRepeatDelay && !isActivelyStrippingAds && !playerBufferState.inAdBreak && (!playerBufferState.lastReloadAt || Date.now() - playerBufferState.lastReloadAt >= 15000) && (!playerBufferState.lastBackupSwitchAt || Date.now() - playerBufferState.lastBackupSwitchAt >= 10000)) {
+                } else if (state.props?.content?.type === 'live' && !player.isPaused() && !tickVideo?.ended && (tickVideo?.readyState ?? 0) >= 1 && playerBufferState.lastFixTime <= now - PlayerBufferingMinRepeatDelay && !isActivelyStrippingAds && !playerBufferState.inAdBreak && (!playerBufferState.lastReloadAt || now - playerBufferState.lastReloadAt >= 15000) && (!playerBufferState.lastBackupSwitchAt || now - playerBufferState.lastBackupSwitchAt >= 10000)) {
                     const m3u8Url = player.core?.state?.path;
-                    if (m3u8Url) {
+                    if (m3u8Url && m3u8Url !== playerBufferState.lastM3u8Path) {
+                      playerBufferState.lastM3u8Path = m3u8Url;
                       const lastSlash = m3u8Url.lastIndexOf('/');
                       const queryStart = m3u8Url.indexOf('?', lastSlash);
                       const fileName = m3u8Url.substring(lastSlash + 1, queryStart !== -1 ? queryStart : undefined);
@@ -4978,7 +5016,7 @@
                     // video.currentTime is the source of truth for actual playback progress —
                     // state.position updates in batches and can appear frozen for ~12s while
                     // the video element advances smoothly (PR #194 / issue #193).
-                    const videoEl = player.getHTMLVideoElement?.();
+                    const videoEl = tickVideo;
                     const videoCurrentTime = videoEl?.currentTime;
                     if (position !== undefined && bufferedPosition !== undefined) {
                         // NOTE: This could be improved. It currently lets the player fully eat the full buffer before it triggers pause/play
@@ -5084,10 +5122,10 @@
                             // First visible tick after a hidden span: let the baseline below be
                             // rewritten, and compare from the next tick's normal interval.
                             playerBufferState.positionBaselineStale = false;
-                        } else if (playerBufferState.position > 0 && position - playerBufferState.position > 5 && !playerBufferState.inAdBreak && (!playerBufferState.lastBackupSwitchAt || Date.now() - playerBufferState.lastBackupSwitchAt >= 10000) && (!playerBufferState.lastDriftStartedAt || Date.now() - playerBufferState.lastDriftStartedAt >= 30000)) {
+                        } else if (playerBufferState.position > 0 && position - playerBufferState.position > 5 && !playerBufferState.inAdBreak && (!playerBufferState.lastBackupSwitchAt || now - playerBufferState.lastBackupSwitchAt >= 10000) && (!playerBufferState.lastDriftStartedAt || now - playerBufferState.lastDriftStartedAt >= 30000)) {
                             console.log('[AD DEBUG] Position jumped ' + (position - playerBufferState.position).toFixed(1) + 's — starting drift correction');
-                            startDriftCorrection(player.getHTMLVideoElement?.());
-                            playerBufferState.lastDriftStartedAt = Date.now();
+                            startDriftCorrection(videoEl);
+                            playerBufferState.lastDriftStartedAt = now;
                         }
                         playerBufferState.position = position;
                         playerBufferState.videoCurrentTime = videoCurrentTime;
@@ -5355,13 +5393,15 @@
         // hideTwitchAdOverlays during the active ad break; some overlays have their own
         // lifecycle and stay visible afterwards. Running here on every monitor tick
         // (1-3s cadence) keeps them hidden without a dedicated interval.
-        try { hideTwitchAdOverlays(); } catch {}
-        // Visibility-aware backoff: poll 3x slower when tab is hidden (but NOT during PiP — user is still watching).
+        try { hideTwitchAdOverlays(false, tickVideo); } catch {}
+        // Visibility-aware backoff: poll 3x slower when tab is hidden (but NOT during PiP — user is still watching)
+        // or when on a non-player Twitch page (directory/Following/settings — no .video-player container).
         // Exception: don't back off during an active ad break — hidden-tab recovery (backup search → reload) is
         // already slowed by browser timer clamping; the 3x backoff compounds the "stuck loading until refocus"
         // stall some users hit when a break starts on a backgrounded tab (issue #129). Workaround, not a full fix:
         // background media deprioritization is browser-level. Negligible cost — only polls faster while hidden + in-break.
-        const shouldThrottle = typeof document !== 'undefined' && isDocumentHidden() && !document.pictureInPictureElement && !playerBufferState.inAdBreak;
+        const isNonPlayerPage = !playerForMonitoringBuffering && typeof document !== 'undefined' && !document.querySelector('.video-player');
+        const shouldThrottle = isNonPlayerPage || (typeof document !== 'undefined' && isDocumentHidden() && !document.pictureInPictureElement && !playerBufferState.inAdBreak);
         rescheduleDelay = shouldThrottle ? PlayerBufferingDelay * 3 : PlayerBufferingDelay;
         } finally {
             // One chain only. The visibilitychange hook below fires an extra tick to catch stalls
@@ -5629,33 +5669,33 @@
         const st = frozenPictureState;
         try {
             const now = Date.now();
-            const endFreeze = () => { st.frozenFor = 0; st.frozenSince = 0; st.logged = false; st.counted = false; st.onReturn = false; };// silently: no 'moving again' line
-            const reset = () => { st.time = -1; st.frames = -1; endFreeze(); };
-            if (!video || typeof video.getVideoPlaybackQuality !== 'function') { reset(); return; }
+            const endFreeze = noteFrozenPicture._endFreeze || (noteFrozenPicture._endFreeze = (s) => { s.frozenFor = 0; s.frozenSince = 0; s.logged = false; s.counted = false; s.onReturn = false; });// silently: no 'moving again' line
+            const reset = noteFrozenPicture._reset || (noteFrozenPicture._reset = (s) => { s.time = -1; s.frames = -1; s.frozenFor = 0; s.frozenSince = 0; s.logged = false; s.counted = false; s.onReturn = false; });
+            if (!video || typeof video.getVideoPlaybackQuality !== 'function') { reset(st); return; }
             if (isDocumentHidden()) {
                 st.sawHidden = true;
                 st.visibleSince = 0;
-                reset();
+                reset(st);
                 return;
             }
             if (!st.visibleSince) { st.visibleSince = now; }
-            if (st.el !== video) { st.el = video; reset(); }
+            if (st.el !== video) { st.el = video; reset(st); }
             const t = Number(video.currentTime) || 0;
             const f = video.getVideoPlaybackQuality().totalVideoFrames;
             const prevT = st.time, prevF = st.frames;
             st.time = t;
             st.frames = f;
-            if (prevT < 0 || video.paused || video.ended || video.readyState < 2) { endFreeze(); return; }
+            if (prevT < 0 || video.paused || video.ended || video.readyState < 2) { endFreeze(st); return; }
             const dt = t - prevT;
             if (f > prevF) {
                 if (st.logged) {
                     console.log('[AD DEBUG] Picture moving again after ' + ((now - st.frozenSince) / 1000).toFixed(1) + 's frozen (playhead ran ' + st.frozenFor.toFixed(1) + 's meanwhile), page visible ' + ((now - st.visibleSince) / 1000).toFixed(1) + 's' + (st.onReturn ? ', a freeze that began as the page became visible' : ''));
                 }
-                endFreeze();
+                endFreeze(st);
                 return;
             }
             if (dt <= 0.2) { return; }// playhead not moving either: a stall, which the stall checks own
-            if (dt > 5) { endFreeze(); return; }// a seek (gap seek, nudge, catch-up), not playback: rebaseline
+            if (dt > 5) { endFreeze(st); return; }// a seek (gap seek, nudge, catch-up), not playback: rebaseline
             if (!st.frozenSince) { st.frozenSince = now; }
             st.frozenFor += dt;
             if (st.counted || st.frozenFor < 1) { return; }
@@ -6016,9 +6056,8 @@
         neutralizeSdaLayout.running = true;
         try {
             const resetProps = neutralizeSdaLayout._props || (neutralizeSdaLayout._props = ['width', 'height', 'inset-inline-start', 'inset-inline-end', 'top', 'left', 'right', 'bottom', 'transform', 'transition']);
-            let hadSdaClass = false;
-            const stripClasses = (el) => {
-                if (!el || !el.classList || typeof el.classList.remove !== 'function') { return; }
+            const stripClasses = neutralizeSdaLayout._stripClasses || (neutralizeSdaLayout._stripClasses = (el) => {
+                if (!el || !el.classList || typeof el.classList.remove !== 'function') { return false; }
                 let toRemove = null;
                 for (let j = 0; j < el.classList.length; j++) {
                     const cls = el.classList[j];
@@ -6027,17 +6066,13 @@
                         toRemove.push(cls);
                     }
                 }
-                if (toRemove) {
-                    for (const cls of toRemove) {
-                        el.classList.remove(cls);
-                        hadSdaClass = true;
-                    }
+                if (!toRemove) { return false; }
+                for (const cls of toRemove) {
+                    el.classList.remove(cls);
                 }
-            };
-            stripClasses(scope);
-            const sdaNodes = scope.querySelectorAll('[class*="video-player--stream-display-ad"]');
-            for (const node of sdaNodes) { stripClasses(node); }
-            const resetVideoRef = (el) => {
+                return true;
+            });
+            const resetVideoRef = neutralizeSdaLayout._resetVideoRef || (neutralizeSdaLayout._resetVideoRef = (el, hadSda, props) => {
                 const st = el && el.style;
                 if (!st || typeof st.getPropertyValue !== 'function' || typeof st.removeProperty !== 'function') { return; }
                 const widthVal = st.getPropertyValue('width') || '';
@@ -6045,22 +6080,28 @@
                 const insetStart = st.getPropertyValue('inset-inline-start') || '';
                 const insetEnd = st.getPropertyValue('inset-inline-end') || '';
                 const hasInlineShrink = !!(insetStart || insetEnd || widthVal.includes('calc(') || heightVal.includes('calc('));
-                if (!hadSdaClass && !hasInlineShrink) { return; }
-                for (const prop of resetProps) {
+                if (!hadSda && !hasInlineShrink) { return; }
+                for (const prop of props) {
                     if (st.getPropertyValue(prop)) { st.removeProperty(prop); }
                 }
-            };
+            });
+            let hadSdaClass = stripClasses(scope);
+            const sdaNodes = scope.querySelectorAll('[class*="video-player--stream-display-ad"]');
+            for (const node of sdaNodes) {
+                if (stripClasses(node)) { hadSdaClass = true; }
+            }
             if (typeof scope.getAttribute === 'function' && scope.getAttribute('data-a-target') === 'video-ref') {
-                resetVideoRef(scope);
+                resetVideoRef(scope, hadSdaClass, resetProps);
             }
             const videoRefs = scope.querySelectorAll('[data-a-target="video-ref"]');
-            for (const videoRef of videoRefs) { resetVideoRef(videoRef); }
+            for (const videoRef of videoRefs) { resetVideoRef(videoRef, hadSdaClass, resetProps); }
         } finally {
             neutralizeSdaLayout.running = false;
         }
     }
-    // Watch only the active .video-player subtree for class/style mutations so SDA shrink states
-    // are neutralized on the same microtask without observing chat or sidebar churn. Main scope only.
+    // Watch only the active .video-player subtree for class/style/childList mutations so SDA
+    // shrink states and dynamically inserted SDA wrappers are neutralized on the same microtask
+    // without observing chat or sidebar churn, while ignoring unrelated player chrome mutations.
     function ensureSdaLayoutObserver(playerRoot) {
         try {
             if (!playerRoot || typeof MutationObserver === 'undefined') { return; }
@@ -6070,35 +6111,123 @@
                 ensureSdaLayoutObserver.observer = null;
                 ensureSdaLayoutObserver.target = null;
             }
-            const observer = new MutationObserver(() => {
-                try { neutralizeSdaLayout(playerRoot); } catch {}
+            const hideSdaNode = ensureSdaLayoutObserver._hideSdaNode || (ensureSdaLayoutObserver._hideSdaNode = (el) => {
+                if (!el || !el.style || typeof el.style.setProperty !== 'function') { return; }
+                if (el.dataset && !el.dataset.tasHidden) {
+                    el.dataset.tasHidden = '';
+                    el.style.setProperty('display', 'none', 'important');
+                    if (typeof loggedSdaHide !== 'undefined' && !loggedSdaHide) {
+                        loggedSdaHide = true;
+                        console.log('[AD DEBUG] Hidden Twitch stream display ad');
+                    }
+                }
             });
-            observer.observe(playerRoot, { attributes: true, attributeFilter: ['class', 'style'], subtree: true });
+            const observer = new MutationObserver((mutations) => {
+                try {
+                    if (!Array.isArray(mutations) || mutations.length === 0) {
+                        neutralizeSdaLayout(playerRoot);
+                        return;
+                    }
+                    let needsLayoutSweep = false;
+                    for (let i = 0; i < mutations.length; i++) {
+                        const m = mutations[i];
+                        if (!m) { continue; }
+                        if (m.type === 'childList') {
+                            const added = m.addedNodes;
+                            if (added && added.length) {
+                                for (let j = 0; j < added.length; j++) {
+                                    const node = added[j];
+                                    if (!node || (node.nodeType !== undefined && node.nodeType !== 1)) { continue; }
+                                    const sel = typeof node.getAttribute === 'function' ? node.getAttribute('data-test-selector') : null;
+                                    if (sel === 'sda-wrapper' || sel === 'shoppable-sda-wrapper') {
+                                        hideSdaNode(node);
+                                        needsLayoutSweep = true;
+                                    } else if (typeof node.querySelectorAll === 'function' && (node.childElementCount === undefined || node.childElementCount > 0)) {
+                                        const nested = node.querySelectorAll('[data-test-selector="sda-wrapper"], [data-test-selector="shoppable-sda-wrapper"]');
+                                        for (let k = 0; k < nested.length; k++) {
+                                            hideSdaNode(nested[k]);
+                                            needsLayoutSweep = true;
+                                        }
+                                    }
+                                    if (!needsLayoutSweep && typeof node.className === 'string' && node.className.includes('video-player--stream-display-ad')) {
+                                        needsLayoutSweep = true;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
+                        const t = m.target;
+                        if (!t) { needsLayoutSweep = true; break; }
+                        if (m.attributeName === 'class') {
+                            if (typeof t.className === 'string') {
+                                if (t.className.includes('video-player--stream-display-ad')) { needsLayoutSweep = true; break; }
+                            } else if (t.classList) {
+                                for (let j = 0; j < t.classList.length; j++) {
+                                    const cls = t.classList[j];
+                                    if (typeof cls === 'string' && cls.indexOf('video-player--stream-display-ad') === 0) {
+                                        needsLayoutSweep = true;
+                                        break;
+                                    }
+                                }
+                                if (needsLayoutSweep) { break; }
+                            }
+                        } else if (m.attributeName === 'style') {
+                            if (typeof t.getAttribute === 'function' && t.getAttribute('data-a-target') === 'video-ref') {
+                                const st = t.style;
+                                if (!st || typeof st.getPropertyValue !== 'function'
+                                    || st.getPropertyValue('inset-inline-start')
+                                    || st.getPropertyValue('inset-inline-end')
+                                    || (st.getPropertyValue('width') || '').includes('calc(')
+                                    || (st.getPropertyValue('height') || '').includes('calc(')) {
+                                    needsLayoutSweep = true;
+                                    break;
+                                }
+                            }
+                        } else if (!m.attributeName) {
+                            needsLayoutSweep = true;
+                            break;
+                        }
+                    }
+                    if (needsLayoutSweep) {
+                        neutralizeSdaLayout(playerRoot);
+                    }
+                } catch {}
+            });
+            observer.observe(playerRoot, { attributes: true, attributeFilter: ['class', 'style'], childList: true, subtree: true });
             ensureSdaLayoutObserver.observer = observer;
             ensureSdaLayoutObserver.target = playerRoot;
             neutralizeSdaLayout(playerRoot);
         } catch {}
     }
     // Hide Twitch's ad break / Turbo promo / stream display ad overlays when we're already blocking ads
-    function hideTwitchAdOverlays(forceLayoutSweep) {
+    function hideTwitchAdOverlays(forceLayoutSweep, primaryVideoOverride) {
         ensureSdaNoShrinkStyle();
         if (!cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) return;
-        if (typeof MutationObserver === 'undefined') {
-            neutralizeSdaLayout(cachedPlayerRootDiv);
-        } else if (ensureSdaLayoutObserver.target !== cachedPlayerRootDiv || !ensureSdaLayoutObserver.observer) {
-            ensureSdaLayoutObserver(cachedPlayerRootDiv);
-        } else if (forceLayoutSweep) {
-            neutralizeSdaLayout(cachedPlayerRootDiv);
-        }
-        // Hide stream display ad (SDA) wrapper
-        const sdaElements = document.querySelectorAll('[data-test-selector="sda-wrapper"], [data-test-selector="shoppable-sda-wrapper"]');
-        for (let i = 0; i < sdaElements.length; i++) {
-            if (!sdaElements[i].dataset.tasHidden) {
-                sdaElements[i].dataset.tasHidden = '';
-                sdaElements[i].style.setProperty('display', 'none', 'important');
-                if (!loggedSdaHide) {
-                    loggedSdaHide = true;
-                    console.log('[AD DEBUG] Hidden Twitch stream display ad');
+        const hiddenNoPip = isDocumentHidden() && !document.pictureInPictureElement;
+        if (!hiddenNoPip || forceLayoutSweep) {
+            const hasObserver = typeof MutationObserver !== 'undefined' && ensureSdaLayoutObserver.target === cachedPlayerRootDiv && !!ensureSdaLayoutObserver.observer;
+            if (typeof MutationObserver === 'undefined') {
+                neutralizeSdaLayout(cachedPlayerRootDiv);
+            } else if (!hasObserver) {
+                ensureSdaLayoutObserver(cachedPlayerRootDiv);
+            } else if (forceLayoutSweep) {
+                neutralizeSdaLayout(cachedPlayerRootDiv);
+            }
+            // Hide stream display ad (SDA) wrapper — #tas-sda-layout-fix CSS already hides both
+            // selectors from frame 0 everywhere, and ensureSdaLayoutObserver catches dynamic
+            // childList additions inside .video-player, so only sweep here on forceLayoutSweep
+            // or when the observer is unavailable/not yet attached.
+            if (forceLayoutSweep || !hasObserver) {
+                const sdaElements = cachedPlayerRootDiv.querySelectorAll('[data-test-selector="sda-wrapper"], [data-test-selector="shoppable-sda-wrapper"]');
+                for (let i = 0; i < sdaElements.length; i++) {
+                    if (!sdaElements[i].dataset.tasHidden) {
+                        sdaElements[i].dataset.tasHidden = '';
+                        sdaElements[i].style.setProperty('display', 'none', 'important');
+                        if (!loggedSdaHide) {
+                            loggedSdaHide = true;
+                            console.log('[AD DEBUG] Hidden Twitch stream display ad');
+                        }
+                    }
                 }
             }
         }
@@ -6110,10 +6239,13 @@
         // fed by MediaSource and always carries a blob: URL, so the primary player can never match
         // this test. The player-owned element is skipped as a second, independent guard.
         // Muted + paused as well as hidden — a display:none <video> still plays audio (TTV-AB v12.0.7).
-        const primaryVideo = playerForMonitoringBuffering?.player?.getHTMLVideoElement?.();
+        const primaryVideo = primaryVideoOverride !== undefined ? primaryVideoOverride : playerForMonitoringBuffering?.player?.getHTMLVideoElement?.();
         const allVideos = document.getElementsByTagName('video');
         for (let i = 0; i < allVideos.length; i++) {
             const vid = allVideos[i];
+            // Steady-state fast path: the live primary player without a prior ad mark can neither
+            // be hidden (guarded by vid !== primaryVideo) nor restored (guarded by dataset.tasAdHidden).
+            if (vid === primaryVideo && !vid.dataset?.tasAdHidden) { continue; }
             // Two independent signals, mirroring TTV-AB's _isIndependentVideoAd (24.0.0, #93):
             //   1. the Amazon ad-CDN host, which cannot false-positive on the live stream, since
             //      MediaSource always gives the primary player a blob: URL;
@@ -6125,52 +6257,51 @@
             try {
                 const liveSrc = vid.currentSrc;
                 const attrSrc = vid.getAttribute('src');
-                // Fast path for the element this loop sees on every tick: MediaSource hands the
-                // primary player a blob: currentSrc and no src attribute, and neither test below
-                // can match that. currentSrc is the RESOLVED resource, so a blob: value also means
-                // the blob won source selection and any <source> child is moot. Skips the <source>
-                // lookup, the URL parse and the label read for the live stream. Not a `continue`:
-                // the restore branch below still has to run, or a recycled ad element handed real
-                // content would stay hidden forever.
+                // Fast path for recycled/non-primary blob: elements: MediaSource hands the player
+                // a blob: currentSrc and no src attribute, and neither test below can match that.
+                // Not a `continue`: the restore branch below still has to run, or a recycled ad
+                // element handed real content would stay hidden forever.
                 const isPlayerBlobElement = !!(liveSrc && liveSrc.startsWith('blob:') && !attrSrc);
-                // currentSrc, the src attribute AND any <source> children — all three, as upstream.
-                // The children are only consulted when the element carries no source of its own,
-                // which keeps a DOM query off the per-tick path in every real case.
-                const srcs = isPlayerBlobElement ? [] : [liveSrc, attrSrc];
-                if (!isPlayerBlobElement && !liveSrc && !attrSrc) {
-                    const sourceEls = vid.getElementsByTagName('source');
-                    for (let s = 0; s < sourceEls.length; s++) { srcs.push(sourceEls[s].getAttribute('src')); }
-                }
-                let firstSrc = '';
-                let firstHost = '';// host of firstSrc when it is parseable — reused by the label gate
-                for (let s = 0; s < srcs.length; s++) {
-                    const vidSrc = srcs[s];
-                    if (!vidSrc) { continue; }
-                    if (vidSrc.startsWith('blob:')) { if (!firstSrc) { firstSrc = vidSrc; } continue; }
-                    const host = new URL(vidSrc, document.location.href).hostname.toLowerCase();
-                    if (!firstSrc) { firstSrc = vidSrc; firstHost = host; }
-                    if (host === 'media-amazon.com' || host.endsWith('.media-amazon.com')) {
-                        adHost = host;
-                        break;
+                if (!isPlayerBlobElement) {
+                    // currentSrc, the src attribute AND any <source> children — all three, as upstream.
+                    // The children are only consulted when the element carries no source of its own,
+                    // which keeps a DOM query off the per-tick path in every real case.
+                    const srcs = [liveSrc, attrSrc];
+                    if (!liveSrc && !attrSrc) {
+                        const sourceEls = vid.getElementsByTagName('source');
+                        for (let s = 0; s < sourceEls.length; s++) { srcs.push(sourceEls[s].getAttribute('src')); }
                     }
-                }
-                // firstHost is set exactly when firstSrc exists and is not a blob: URL, so it
-                // doubles as that gate and saves parsing the same URL a second time.
-                if (!adHost && firstHost) {
-                    // Twitch-served media is never one of these ads, and a clip or VOD plays from a
-                    // Twitch CDN over a plain URL — so refuse the label path for Twitch's own hosts.
-                    // Stricter than upstream on purpose: if Twitch ever serves an ad from its own
-                    // CDN we show that ad, which is the safe direction to fail in.
-                    const twitchOwned = firstHost === 'twitch.tv' || firstHost.endsWith('.twitch.tv')
-                        || firstHost.endsWith('.ttvnw.net') || firstHost.endsWith('.twitchcdn.net')
-                        || firstHost.endsWith('.jtvnw.net');
-                    const label = twitchOwned ? '' : getIndependentVideoAdLabel(vid);
-                    // blob: and Twitch hosts are ruled out; now rule out the player's own element.
-                    // When the player handle is unavailable (nulled across reloads), keep only an
-                    // element we already identified — TTV-AB's suppressedMedia fallback, which is
-                    // what stops the ad flashing with sound during a player restart (their 26.0.0).
-                    if (label && (primaryVideo ? vid !== primaryVideo : !!vid.dataset.tasAdHidden)) {
-                        adLabel = label;
+                    let firstSrc = '';
+                    let firstHost = '';// host of firstSrc when it is parseable — reused by the label gate
+                    for (let s = 0; s < srcs.length; s++) {
+                        const vidSrc = srcs[s];
+                        if (!vidSrc) { continue; }
+                        if (vidSrc.startsWith('blob:')) { if (!firstSrc) { firstSrc = vidSrc; } continue; }
+                        const host = new URL(vidSrc, document.location.href).hostname.toLowerCase();
+                        if (!firstSrc) { firstSrc = vidSrc; firstHost = host; }
+                        if (host === 'media-amazon.com' || host.endsWith('.media-amazon.com')) {
+                            adHost = host;
+                            break;
+                        }
+                    }
+                    // firstHost is set exactly when firstSrc exists and is not a blob: URL, so it
+                    // doubles as that gate and saves parsing the same URL a second time.
+                    if (!adHost && firstHost) {
+                        // Twitch-served media is never one of these ads, and a clip or VOD plays from a
+                        // Twitch CDN over a plain URL — so refuse the label path for Twitch's own hosts.
+                        // Stricter than upstream on purpose: if Twitch ever serves an ad from its own
+                        // CDN we show that ad, which is the safe direction to fail in.
+                        const twitchOwned = firstHost === 'twitch.tv' || firstHost.endsWith('.twitch.tv')
+                            || firstHost.endsWith('.ttvnw.net') || firstHost.endsWith('.twitchcdn.net')
+                            || firstHost.endsWith('.jtvnw.net');
+                        const label = twitchOwned ? '' : getIndependentVideoAdLabel(vid);
+                        // blob: and Twitch hosts are ruled out; now rule out the player's own element.
+                        // When the player handle is unavailable (nulled across reloads), keep only an
+                        // element we already identified — TTV-AB's suppressedMedia fallback, which is
+                        // what stops the ad flashing with sound during a player restart (their 26.0.0).
+                        if (label && (primaryVideo ? vid !== primaryVideo : !!vid.dataset.tasAdHidden)) {
+                            adLabel = label;
+                        }
                     }
                 }
             } catch {}
@@ -6204,20 +6335,25 @@
         }
         const playerRootDiv = cachedPlayerRootDiv;
         if (playerRootDiv != null) {
-            let adBlockDiv = null;
-            adBlockDiv = playerRootDiv.querySelector('.tas-adblock-overlay');
-            if (adBlockDiv == null) {
-                adBlockDiv = document.createElement('div');
-                adBlockDiv.className = 'tas-adblock-overlay';
-                adBlockDiv.innerHTML = '<div class="player-adblock-notice" style="color: white; background-color: rgba(0, 0, 0, 0.8); position: absolute; top: 0px; left: 0px; padding: 5px;"><p></p></div>';
-                adBlockDiv.style.display = 'none';
-                adBlockDiv.P = adBlockDiv.querySelector('p');
-                playerRootDiv.appendChild(adBlockDiv);
+            let adBlockDiv = playerRootDiv._tasAdBlockDiv;
+            if (!adBlockDiv || adBlockDiv.isConnected === false) {
+                adBlockDiv = playerRootDiv.querySelector('.tas-adblock-overlay');
+                if (adBlockDiv == null) {
+                    adBlockDiv = document.createElement('div');
+                    adBlockDiv.className = 'tas-adblock-overlay';
+                    adBlockDiv.innerHTML = '<div class="player-adblock-notice" style="color: white; background-color: rgba(0, 0, 0, 0.8); position: absolute; top: 0px; left: 0px; padding: 5px;"><p></p></div>';
+                    adBlockDiv.style.display = 'none';
+                    adBlockDiv.P = adBlockDiv.querySelector('p');
+                    playerRootDiv.appendChild(adBlockDiv);
+                }
+                playerRootDiv._tasAdBlockDiv = adBlockDiv;
             }
             if (adBlockDiv != null) {
                 isActivelyStrippingAds = data.isStrippingAdSegments;
-                const bannerText = 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : '') + (data.activeBackupPlayerType ? ' (' + data.activeBackupPlayerType + ')' : '');
-                if (adBlockDiv.P.textContent !== bannerText) { adBlockDiv.P.textContent = bannerText; }
+                if (data.hasAds) {
+                    const bannerText = 'Blocking' + (data.isMidroll ? ' midroll' : '') + ' ads' + (data.isStrippingAdSegments ? ' (stripping)' : '') + (data.activeBackupPlayerType ? ' (' + data.activeBackupPlayerType + ')' : '');
+                    if (adBlockDiv.P.textContent !== bannerText) { adBlockDiv.P.textContent = bannerText; }
+                }
                 adBlockDiv.style.display = data.hasAds && playerBufferState.isLive ? 'block' : 'none';
                 if (data.hasAds && !playerBufferState.isLive && !playerBufferState.loggedBannerNotLive) {
                     playerBufferState.loggedBannerNotLive = true;
@@ -6233,7 +6369,44 @@
     }
     // Traverse React's fiber tree to find Twitch's player and player state instances
     function getPlayerAndState() {
-        function findReactNode(root, constraint) {
+        let reactRootNode = null;
+        if (!cachedRootNode || cachedRootNode.isConnected === false) {
+            cachedRootNode = document.querySelector('#root');
+        }
+        const rootNode = cachedRootNode;
+        if (rootNode && rootNode._reactRootContainer && rootNode._reactRootContainer._internalRoot && rootNode._reactRootContainer._internalRoot.current) {
+            reactRootNode = rootNode._reactRootContainer._internalRoot.current;
+        }
+        if (reactRootNode == null && rootNode != null) {
+            const cachedKey = getPlayerAndState._containerKey;
+            if (cachedKey && rootNode[cachedKey]) {
+                reactRootNode = rootNode[cachedKey];
+            } else {
+                const containerName = Object.keys(rootNode).find(x => x.startsWith('__reactContainer') || x.startsWith('__reactFiber'));
+                if (containerName != null) {
+                    getPlayerAndState._containerKey = containerName;
+                    reactRootNode = rootNode[containerName];
+                }
+            }
+        }
+        if (!reactRootNode) {
+            return null;
+        }
+        // O(1) cache fast path: reuse live player/state pair across 600ms ticks while video stays connected.
+        const now = Date.now();
+        const cached = getPlayerAndState._cache;
+        if (cached && cached.rootNode === cachedRootNode && cached.reactRootNode === reactRootNode && cached.player && cached.state && (now - cached.at) < 5000) {
+            try {
+                const vid = typeof cached.player.getHTMLVideoElement === 'function' ? cached.player.getHTMLVideoElement() : null;
+                if (vid && vid.isConnected === true && cached.player.core && cached.state.setSrc) {
+                    getPlayerAndState.firstPlayerNullAt = 0;
+                    getPlayerAndState.firstStateNullAt = 0;
+                    return cached.pair;
+                }
+            } catch {}
+            getPlayerAndState._cache = null;
+        }
+        const findReactNode = getPlayerAndState._findReactNode || (getPlayerAndState._findReactNode = function findReactNode(root, constraint) {
             if (root.stateNode && constraint(root.stateNode)) {
                 return root.stateNode;
             }
@@ -6246,48 +6419,7 @@
                 node = node.sibling;
             }
             return null;
-        }
-        function findReactRootNode() {
-            let reactRootNode = null;
-            if (!cachedRootNode || cachedRootNode.isConnected === false) {
-                cachedRootNode = document.querySelector('#root');
-            }
-            const rootNode = cachedRootNode;
-            if (rootNode && rootNode._reactRootContainer && rootNode._reactRootContainer._internalRoot && rootNode._reactRootContainer._internalRoot.current) {
-                reactRootNode = rootNode._reactRootContainer._internalRoot.current;
-            }
-            if (reactRootNode == null && rootNode != null) {
-                const cachedKey = getPlayerAndState._containerKey;
-                if (cachedKey && rootNode[cachedKey]) {
-                    reactRootNode = rootNode[cachedKey];
-                } else {
-                    const containerName = Object.keys(rootNode).find(x => x.startsWith('__reactContainer') || x.startsWith('__reactFiber'));
-                    if (containerName != null) {
-                        getPlayerAndState._containerKey = containerName;
-                        reactRootNode = rootNode[containerName];
-                    }
-                }
-            }
-            return reactRootNode;
-        }
-        const reactRootNode = findReactRootNode();
-        if (!reactRootNode) {
-            return null;
-        }
-        // O(1) cache fast path: reuse live player/state across 600ms ticks while video stays connected.
-        const now = Date.now();
-        const cached = getPlayerAndState._cache;
-        if (cached && cached.rootNode === cachedRootNode && cached.reactRootNode === reactRootNode && cached.player && cached.state && (now - cached.at) < 5000) {
-            try {
-                const vid = typeof cached.player.getHTMLVideoElement === 'function' ? cached.player.getHTMLVideoElement() : null;
-                if (vid && vid.isConnected === true && cached.player.core && cached.state.setSrc) {
-                    getPlayerAndState.firstPlayerNullAt = 0;
-                    getPlayerAndState.firstStateNullAt = 0;
-                    return { player: cached.player, state: cached.state };
-                }
-            } catch {}
-            getPlayerAndState._cache = null;
-        }
+        });
         // Primary: named property lookup
         let player = findReactNode(reactRootNode, node => node.setPlayerActive && node.props && node.props.mediaPlayerInstance);
         watchPlayerErrors(player);
@@ -6329,13 +6461,14 @@
         } else {
             getPlayerAndState.firstStateNullAt = 0;// reset on successful find
         }
-        if (player && finalPlayerState) {
-            getPlayerAndState._cache = { rootNode: cachedRootNode, reactRootNode: reactRootNode, player: player, state: finalPlayerState, at: now };
-        }
-        return  {
+        const pair = {
             player: player,
             state: finalPlayerState
         };
+        if (player && finalPlayerState) {
+            getPlayerAndState._cache = { rootNode: cachedRootNode, reactRootNode: reactRootNode, player: player, state: finalPlayerState, pair: pair, at: now };
+        }
+        return pair;
     }
     // Apple touch-device detection. iPadOS 13+ reports navigator.platform 'MacIntel' with a desktop
     // Safari UA — distinguished from a real Mac only by touch support (real Macs report maxTouchPoints 0).
@@ -6446,8 +6579,16 @@
             // Mirrors TTV-AB's _PLAYER_PREFERENCE_KEYS coverage.
             const PRESERVED_LS_KEYS = ['video-quality', 'video-muted', 'volume', 'lowLatencyModeEnabled', 'persistenceEnabled'];
             const lsSnapshot = {};
+            // Capture this tab's own mute state before touching localStorage: on Firefox
+            // (localStorageHookFailed), shared localStorage may hold another tab's mute flag.
+            const tabMutedBeforeReload = (localStorageHookFailed && player?.core?.state && typeof player.core.state.muted === 'boolean') ? player.core.state.muted : null;
+            const lsHook = typeof tasLocalStorageHook === 'object' && tasLocalStorageHook ? tasLocalStorageHook : null;
+            const lsOwnedReal = {};
+            const lsEpochs = {};
             try {
                 for (const k of PRESERVED_LS_KEYS) {
+                    lsOwnedReal[k] = lsHook && lsHook.canWriteReal ? lsHook.canWriteReal(k) : true;
+                    lsEpochs[k] = lsHook && lsHook.getOtherTabEpoch ? lsHook.getOtherTabEpoch(k) : 0;
                     lsSnapshot[k] = localStorage.getItem(k);
                 }
                 if (localStorageHookFailed && player?.core?.state) {
@@ -6455,7 +6596,12 @@
                     localStorage.setItem('volume', player.core.state.volume);
                 }
                 if (player?.core?.state?.quality?.group && isFixedQualityPreference(lsSnapshot['video-quality'])) {
-                    localStorage.setItem('video-quality', JSON.stringify({default:player.core.state.quality.group}));
+                    const pinnedQuality = JSON.stringify({default:player.core.state.quality.group});
+                    if (!lsOwnedReal['video-quality'] && lsHook && lsHook.setTabOnly) {
+                        lsHook.setTabOnly('video-quality', pinnedQuality);
+                    } else {
+                        localStorage.setItem('video-quality', pinnedQuality);
+                    }
                 }
             } catch {}
             playerBufferState.lastReloadAt = Date.now();
@@ -6617,17 +6763,23 @@
                     try {
                         for (const [k, v] of Object.entries(lsSnapshot)) {
                             if (v !== null) {
-                                localStorage.setItem(k, v);
+                                if (lsHook && lsHook.restoreKey) {
+                                    lsHook.restoreKey(k, v, lsOwnedReal[k], lsEpochs[k]);
+                                } else {
+                                    localStorage.setItem(k, v);
+                                }
                             }
                         }
                         // getPlayerVideoElement(), not videos[0]: the last two sites in the
                         // script that still resolved by DOM order, so an ad element first in the
                         // DOM could have taken this unmute and this drift seek (#249/#245).
                         const postReloadVideo = getPlayerVideoElement();
-                        // Respect user's mute intent: only force-unmute if LS didn't say mute.
-                        // Twitch writes video-muted as '{"default":true}' when user muted via UI;
-                        // Chrome autoplay policy can mute even if user didn't (no LS signal).
-                        const userIntendedMute = lsSnapshot['video-muted']?.includes('"default":true');
+                        // Respect user's mute intent: only force-unmute if this tab didn't intend mute.
+                        // On Firefox (localStorageHookFailed), shared localStorage can hold another
+                        // tab's mute flag, so prefer this tab's pre-reload player.core.state.muted.
+                        const userIntendedMute = localStorageHookFailed && tabMutedBeforeReload !== null
+                            ? tabMutedBeforeReload
+                            : !!lsSnapshot['video-muted']?.includes('"default":true');
                         if (postReloadVideo && postReloadVideo.muted && !userIntendedMute) {
                             postReloadVideo.muted = false;
                         }
@@ -7008,6 +7160,7 @@
             // tabs also change shared storage, but they fire a `storage` event here, which updates the
             // snapshot without adopting, so this tab stays isolated from them exactly as before.
             const syncedRealValues = new Map();
+            const otherTabEpoch = new Map();
             const loggedBypassKeys = new Set();// once per key per page: confirms the bypass in a field log
             for (let i = 0; i < keysToCache.length; i++) {
                 const initial = localStorage.getItem(keysToCache[i]);
@@ -7016,6 +7169,57 @@
             }
             const realSetItem = localStorage.setItem;
             const realGetItem = localStorage.getItem;
+            // Register cross-tab storage listener before attempting localStorage method hooks so
+            // Firefox (where hooking throws/fails) still tracks external writes from other tabs.
+            window.addEventListener('storage', (e) => {
+                try {
+                    if (e.storageArea && e.storageArea !== localStorage) {
+                        return;
+                    }
+                    if (e.key === null) {
+                        // clear() in another tab: re-snapshot everything, still without adopting.
+                        for (const k of syncedRealValues.keys()) {
+                            syncedRealValues.set(k, realGetItem.call(localStorage, k));
+                            otherTabEpoch.set(k, (otherTabEpoch.get(k) || 0) + 1);
+                        }
+                    } else if (syncedRealValues.has(e.key)) {
+                        syncedRealValues.set(e.key, e.newValue);
+                        otherTabEpoch.set(e.key, (otherTabEpoch.get(e.key) || 0) + 1);
+                    }
+                } catch {}
+            });
+            if (typeof tasLocalStorageHook === 'object' && tasLocalStorageHook) {
+                tasLocalStorageHook.getOtherTabEpoch = (k) => otherTabEpoch.get(k) || 0;
+                tasLocalStorageHook.canWriteReal = (k) => {
+                    if (localStorageHookFailed || !cachedValues.has(k)) { return true; }
+                    const cached = cachedValues.get(k);
+                    const cachedStr = cached === null || cached === undefined ? null : String(cached);
+                    return cachedStr === syncedRealValues.get(k);
+                };
+                tasLocalStorageHook.setTabOnly = (k, v) => {
+                    if (!localStorageHookFailed && cachedValues.has(k)) {
+                        cachedValues.set(k, v);
+                        return true;
+                    }
+                    return false;
+                };
+                tasLocalStorageHook.restoreKey = (k, v, ownedRealAtStart, epochAtStart) => {
+                    if (!localStorageHookFailed && cachedValues.has(k)) {
+                        cachedValues.set(k, v);
+                        const epochNow = otherTabEpoch.get(k) || 0;
+                        let realMatchesSynced = false;
+                        try { realMatchesSynced = realGetItem.call(localStorage, k) === syncedRealValues.get(k); } catch {}
+                        if (ownedRealAtStart && epochNow === epochAtStart && realMatchesSynced) {
+                            realSetItem.call(localStorage, k, v);
+                            try { syncedRealValues.set(k, realGetItem.call(localStorage, k)); } catch {}
+                        }
+                        return;
+                    }
+                    if ((otherTabEpoch.get(k) || 0) === epochAtStart) {
+                        localStorage.setItem(k, v);
+                    }
+                };
+            }
             localStorage.setItem = maskAsNative(function(key, value) {
                 if (cachedValues.has(key)) {
                     cachedValues.set(key, value);
@@ -7042,21 +7246,6 @@
                 }
                 return realGetItem.apply(this, arguments);
             }, 'getItem');
-            window.addEventListener('storage', (e) => {
-                try {
-                    if (e.storageArea && e.storageArea !== localStorage) {
-                        return;
-                    }
-                    if (e.key === null) {
-                        // clear() in another tab: re-snapshot everything, still without adopting.
-                        for (const k of syncedRealValues.keys()) {
-                            syncedRealValues.set(k, realGetItem.call(localStorage, k));
-                        }
-                    } else if (syncedRealValues.has(e.key)) {
-                        syncedRealValues.set(e.key, e.newValue);
-                    }
-                } catch {}
-            });
             if (localStorage.getItem === realGetItem) {
                 // These hooks are useful to preserve player state on player reload
                 // Firefox doesn't allow hooking of localStorage functions but chrome does
